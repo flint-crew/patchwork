@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 import numpy as np
 
 from patchwork.combine import TileSums, accumulate, empty_sums, finalise
+from patchwork.convolve import check_backend, read_convolved
 from patchwork.coordinates import (
     TileCoordinates,
     map_to_input,
@@ -31,6 +32,7 @@ from patchwork.polarisation import (
 from patchwork.resample import (
     Backend,
     Kernel,
+    _worker_threads,
     input_region,
     interpolate_stack,
     resolve_backend,
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
 
     from numpy.typing import NDArray
 
+    from patchwork.convolve import InputConvolution
     from patchwork.frame import BoundingBox, Frame
     from patchwork.io import ImageInfo, Slices
     from patchwork.options import MosaicOptions, PolarisationOptions, WeightOptions
@@ -78,6 +81,8 @@ class MosaicInput(NamedTuple):
     """The (RA, Dec) its Q and U are referenced to north at, or None if they are referenced to north at every pixel"""
     usable_channels: tuple[bool, ...] = ()
     """Which channels hold an image, by their restoring beam, where empty means every channel"""
+    convolution: InputConvolution | None = None
+    """How its images are convolved to their target beams as they are read, if they are convolved on the fly"""
 
 
 class TileResult(NamedTuple):
@@ -127,6 +132,22 @@ def _rotation_into_mosaic(
     return rotation
 
 
+def convolving_threads(options: MosaicOptions) -> int:
+    """The threads of a tile that convolve its inputs on the fly: the readers of the fused backend, or the one thread the others make a tile with."""
+    if resolve_backend(options.resample.backend) != "fused":
+        return 1
+    from patchwork.fused import (  # noqa: PLC0415
+        CONVOLVING_KERNEL_SHARE,
+        kernel_threads,
+        split_threads,
+    )
+
+    threads = kernel_threads(options.resample.tile_threads)
+    return split_threads(
+        threads, options.resample.kernel_threads, CONVOLVING_KERNEL_SHARE
+    )[1]
+
+
 class _Sampler(NamedTuple):
     """Interpolates the channels of images on one input grid at the positions of a region of a tile"""
 
@@ -136,11 +157,15 @@ class _Sampler(NamedTuple):
     y: NDArray[np.float64]
     kernel: Kernel
     backend: Backend
+    convolution: InputConvolution | None = None
 
     def image(self, path: Path) -> tuple[NDArray[np.float64], NDArray[np.bool]]:
-        """The interpolated channels of an image, and which are valid."""
+        """The interpolated channels of an image, convolved first if its input is convolved on the fly, and which are valid."""
         # float32 halves the memory of the block, and interpolation sums in float64 either way
-        block = read_block(path, self.window, self.channels, dtype=np.float32)
+        if self.convolution is None:
+            block = read_block(path, self.window, self.channels, dtype=np.float32)
+        else:
+            block = read_convolved(path, self.window, self.channels, self.convolution)
         return interpolate_stack(block, self.x, self.y, self.kernel, self.backend)
 
     def weight(
@@ -173,6 +198,12 @@ def mosaic_tile(
     Returns:
         TileResult: The finished tile
     """
+    if any(
+        item.convolution is not None and item.convolution.backend == "rust"
+        for item in inputs
+    ):
+        # Before the first window is convolved, which makes convolve-rs's threads
+        check_backend("rust", convolving_threads(options) * _worker_threads())
     if resolve_backend(options.resample.backend) == "fused":
         from patchwork.fused import mosaic_tile_fused  # noqa: PLC0415
 
@@ -243,7 +274,7 @@ def _add_input(
         return
     x, y = x - window[1].start, y - window[0].start
 
-    sampler = _Sampler(window, channels, x, y, kernel, backend)
+    sampler = _Sampler(window, channels, x, y, kernel, backend, item.convolution)
     interpolated = [sampler.image(path) for path in item.planes]
     planes = [values for values, _ in interpolated]
     valid = [is_valid & usable[:, None, None] for _, is_valid in interpolated]

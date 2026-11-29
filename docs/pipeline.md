@@ -8,7 +8,8 @@ process is the one that runs `patchwork-pipeline`, or calls `run_pipeline`.
 
 1. The restoring beams of the images are read, and the beam that each channel is
    convolved to is found (with `--convolve natural` or `total`).
-2. Each image or cube is convolved on a worker (with `--convolve`).
+2. Each image or cube is convolved on a worker (with `--convolve`), or, with
+   `--convolve-on-the-fly`, each tile convolves the windows it reads.
 3. The noise of each channel of each image is measured on a worker (with
    `image_weight` other than `none`).
 4. The images are grouped into beams, and the frame and inputs of the mosaic are

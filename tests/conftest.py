@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -56,6 +57,23 @@ def image_header(
     header["BUNIT"] = "Jy/beam"
     header["TELESCOP"] = "ASKAP"
     return header
+
+
+@pytest.fixture(
+    params=[
+        "scipy",
+        pytest.param(
+            "rust",
+            marks=pytest.mark.skipif(
+                importlib.util.find_spec("convolve_rs") is None,
+                reason="needs convolve-rs",
+            ),
+        ),
+    ]
+)
+def backend(request: pytest.FixtureRequest) -> str:
+    """Each convolution backend."""
+    return str(request.param)
 
 
 @pytest.fixture(autouse=True)
@@ -115,6 +133,19 @@ def make_image(tmp_path: Path, sky_model: SkyModel) -> ImageFactory:
         return path
 
     return factory
+
+
+@pytest.fixture
+def noisy_images(make_image: ImageFactory) -> list[Path]:
+    """Three overlapping images, one with a patch of blank pixels."""
+    images = [
+        make_image("a.fits", 150.0, -30.0, noise=1e-3, seed=1),
+        make_image("b.fits", 150.5, -29.9, noise=2e-3, seed=2),
+        make_image("c.fits", 150.2, -30.3, noise=1e-3, seed=3),
+    ]
+    with fits.open(images[1], mode="update") as hdul:
+        hdul[0].data[0, 0, 60:75, 80:120] = np.nan
+    return images
 
 
 def strided_weights(

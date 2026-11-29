@@ -173,6 +173,42 @@ With more than one thread, three things happen at once in a tile:
 Finding where each input falls on a tile is still Python, so larger tiles keep
 the threads busier: use a `tile_size` of 1024 or 2048 with many threads.
 
+## Convolving on the fly
+
+With `--convolve-on-the-fly` (see [convolution](convolution.md)) no convolved
+copy of an input is written or read back: about 4 TB for each Stokes of a full
+RACS cube mosaic. Each tile instead reads each input's window with a margin of
+at least 16 pixels, and convolves it in the threads that read it.
+
+- **Work.** The margin is read and convolved again by each tile it borders. With
+  a 16-pixel margin that is about 6% more for 1024-pixel tiles, 13% for 512, and
+  27% for zarr chunks of 256; a wider kernel's margin costs more.
+  `--fits-writer workers` makes strips only a few rows high, which can convolve
+  several times what they keep, so patchwork warns of it; tiles or zarr chunks
+  waste less.
+- **Threads.** The convolution joins the reading, so a fused tile that convolves
+  gives its kernels half its threads, rather than 5 of 8, and the other half
+  read and convolve. `--kernel-threads` sets the split. Convolving a 1024-pixel
+  tile's 6 inputs of 4 images over 16 channels takes about 2.7 s of thread time
+  with scipy, about what the kernels take to add them. The numpy and numba
+  backends convolve in the one thread that makes the tile.
+- **convolve-rs.** With `--convolve-backend rust`, the reading threads hand each
+  window to convolve-rs, whose own threads are sized to them, through
+  `RAYON_NUM_THREADS`, when a process first convolves. Per 1100² window and
+  channel on a 14-core Mac:
+
+  | Backend     | Threads | Time  |
+  | ----------- | ------- | ----- |
+  | scipy       | 1       | 15 ms |
+  | convolve-rs | 1       | 27 ms |
+  | convolve-rs | 14      | 5 ms  |
+
+  Which is faster in a whole mosaic depends on the machine, and on how busy the
+  kernels keep the CPUs.
+
+- **Memory.** Each reading thread holds its window grown by the margin, and the
+  FFTs of one channel of it, rather than three padded planes of a whole image.
+
 The reading and finding threads run on the same CPUs as numba's, and a parallel
 kernel finishes when its slowest thread does, so a numba thread that waits for a
 CPU holds up the rest. On a 16-core node the kernels alone ran 13 times faster
@@ -261,20 +297,6 @@ Three things differ:
 
 - Interpolating weight images in the fused kernels, and making the fused backend
   the one `auto` chooses.
-- Convolving in flight, as each tile reads its inputs, instead of writing
-  convolved cubes and reading them back. The kernel is the difference of the
-  beams, which reaches only a few pixels (`reach` in `convolve_to_beam`), so a
-  tile needs its input window plus that margin, convolved with window-sized FFTs
-  in the reader threads; neighbouring tiles repeat only the margin. It would
-  remove the intermediate cubes, about 4 TB for each Stokes of a full RACS cube
-  mosaic, for about the same computing. What has to be settled first: the noise
-  weights are measured on the convolved cubes, so they would instead be measured
-  on convolved samples of the strided rows (with the margin); the NaN mask
-  doubles the FFTs of inputs with NaNs; the tapers become one per input, channel
-  and tile; and the convolution joins each tile's read phase, so the readers
-  must stay ahead of the kernels. The convolved cubes are also a product
-  (`keep_convolved`, `patchwork convolve`), so the separate pass stays as an
-  option.
 - Interpolating the primary beam from the coordinate grid. The beam is smooth,
   but it is evaluated at every pixel, because the cutoff is applied to it.
 - Summing in float32. This would halve the memory traffic of the sums, but

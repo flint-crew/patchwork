@@ -105,8 +105,12 @@ def write_beam_cubes(
     casa_order: bool = False,
     blank_channel: int | None = None,
     beams: tuple[BeamShape, ...] | None = None,
+    stokes_beams: dict[str, tuple[BeamShape, ...]] | None = None,
 ) -> dict[str, Path]:
-    """I, Q and U cubes of one beam, still carrying the Gaussian primary beam, with Q and U in the frame of the beam."""
+    """I, Q and U cubes of one beam, still carrying the Gaussian primary beam, with Q and U in the frame of the beam.
+
+    ``stokes_beams`` gives some of the cubes, by their key, beams of their own.
+    """
     header = cube_header(centre, 1, size, casa_order)
     wcs = celestial_wcs(header)
     y, x = np.mgrid[:size, :size]
@@ -134,7 +138,9 @@ def write_beam_cubes(
     for stokes, (key, data) in enumerate(planes.items(), start=1):
         stokes_header = cube_header(centre, stokes, size, casa_order)
         path = create_output_fits(
-            tmp_path / f"{name}.{key}.fits", stokes_header, channel_beams
+            tmp_path / f"{name}.{key}.fits",
+            stokes_header,
+            (stokes_beams or {}).get(key, channel_beams),
         )
         cube = np.array(data, dtype=np.float32)
         with fits.open(path, mode="update") as hdul:

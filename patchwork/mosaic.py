@@ -41,7 +41,11 @@ from patchwork.convolve import (
     channel_target_beams,
     check_backend,
     convolve_cube,
+    convolved_channel_beams,
     convolved_name,
+    convolved_weights,
+    image_convolution,
+    input_convolution,
 )
 from patchwork.io import BeamShape, ImageInfo, check_output_fits, read_image_info
 from patchwork.logging import logger, setup_logging
@@ -69,7 +73,7 @@ from patchwork.plan import (
 from patchwork.polarisation import STOKES_CODES
 from patchwork.primary_beam import beam_model
 from patchwork.resample import _worker_threads, available_cpus, tile_threads
-from patchwork.tile import PlaneWeight
+from patchwork.tile import PlaneWeight, convolving_threads
 from patchwork.weights import measure_weights
 from patchwork.write import (
     _duration,
@@ -81,6 +85,8 @@ from patchwork.write import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
+
+    from patchwork.plan import MosaicPlan
 
 
 class _PlanFile:
@@ -219,6 +225,9 @@ def mosaic(
     if processes and executor is not None:
         msg = "processes makes patchwork's own pool of processes, so cannot be given with an executor"
         raise ValueError(msg)
+    if run_options.convolve_on_the_fly and run_options.keep_convolved:
+        msg = "keep_convolved keeps the convolved copies of the inputs, which convolve_on_the_fly never writes"
+        raise ValueError(msg)
     if run_options.convolve != "none":
         # Before any file is read, so that a missing convolve-rs is found first
         check_backend(convolve_options.convolve_backend)
@@ -230,10 +239,15 @@ def mosaic(
                 resample=options.resample.model_copy(update={"tile_threads": shared})
             )
         if run_options.convolve != "none" and not processes:
-            # The pool's threads share the convolve-rs threads of this process
+            # The pool's threads share the convolve-rs threads of this process:
+            # in the tiles' readers on the fly, or else in the cubes' threads
+            threads = (
+                convolving_threads(options)
+                if run_options.convolve_on_the_fly
+                else tile_threads(options.resample.tile_threads)
+            )
             check_backend(
-                convolve_options.convolve_backend,
-                max(max_workers, 1) * tile_threads(options.resample.tile_threads),
+                convolve_options.convolve_backend, max(max_workers, 1) * threads
             )
         with _own_pool(max_workers, processes) as (pool, pool_share):
             return mosaic(
@@ -317,7 +331,38 @@ def mosaic(
 
     beams = None
     convolved: list[Path] = []
-    if run_options.convolve != "none":
+    # On the fly: each image as it is read, and how each is convolved
+    native: dict[Path, ImageInfo] = {}
+    planned: dict[Path, tuple[tuple[BeamShape, ...], tuple[int, ...]]] = {}
+    if run_options.convolve == "none" and run_options.convolve_on_the_fly:
+        logger.warning(
+            "convolve_on_the_fly does nothing, as convolve is none, so nothing is convolved"
+        )
+    if run_options.convolve != "none" and run_options.convolve_on_the_fly:
+        beams = channel_target_beams(
+            infos + stokes_i, run_options.convolve, convolve_options, channels
+        )
+        native = {info.path: info for info in infos + stokes_i}
+        logger.info(
+            f"Convolving {len(native)} inputs to {len(set(beams[channels]))} beams as the tiles are made"
+        )
+        # Every channel's kernel is found now, so that a target that does not
+        # enclose an input stops the mosaic before anything is written
+        planned = {
+            path: image_convolution(
+                info, beams, convolve_options.beam_cutoff_arcsec, channels
+            )
+            for path, info in native.items()
+        }
+        # Each image is described as its convolved copy would be, by the beams
+        # its channels are convolved to
+        infos = [
+            _as_convolved(info, beams, convolve_options, channels) for info in infos
+        ]
+        stokes_i = [
+            _as_convolved(info, beams, convolve_options, channels) for info in stokes_i
+        ]
+    elif run_options.convolve != "none":
         beams = channel_target_beams(
             infos + stokes_i, run_options.convolve, convolve_options, channels
         )
@@ -401,9 +446,28 @@ def mosaic(
             for values in measured
         ]
 
+        if native:
+            # Measured at each image's own resolution, and scaled to the beams it
+            # is convolved to
+            plane_weights = [
+                PlaneWeight(
+                    values=convolved_weights(
+                        weight.values,
+                        native[info.path].channel_beams,
+                        info.channel_beams,
+                    )
+                )
+                for weight, info in zip(plane_weights, infos, strict=True)
+            ]
+
         stages.append(("measuring noise", time.monotonic() - stage_started))
         logger.info(
             f"Measured the noise of {len(infos)} images in {_duration(stages[-1][1])}"
+            + (
+                ", at their own resolution, scaled to their target beams"
+                if native
+                else ""
+            )
         )
         stage_started = time.monotonic()
 
@@ -418,6 +482,10 @@ def mosaic(
         run_options,
         beams=beams if given_beams is None else given_beams,
     )
+    if planned and beams is not None:
+        plan = _convolve_on_the_fly(
+            plan, native, planned, beams, convolve_options, run_options
+        )
     create_outputs(plan, run_options)
     run_tiles(
         plan,
@@ -442,6 +510,57 @@ def mosaic(
         f"Written {', '.join(map(str, (*names.images, *names.weights, *names.noises)))}"
     )
     return names
+
+
+def _as_convolved(
+    info: ImageInfo,
+    beams: tuple[BeamShape, ...],
+    options: ConvolveOptions,
+    channels: slice,
+) -> ImageInfo:
+    """An image described as its convolved copy would be: with the beam each of its channels is convolved to, or ``NO_BEAM`` where it is left blank."""
+    convolved = convolved_channel_beams(
+        info.channel_beams, beams, options.beam_cutoff_arcsec, channels
+    )
+    return info._replace(channel_beams=convolved, beam=convolved[0])
+
+
+def _convolve_on_the_fly(
+    plan: MosaicPlan,
+    native: dict[Path, ImageInfo],
+    planned: dict[Path, tuple[tuple[BeamShape, ...], tuple[int, ...]]],
+    beams: tuple[BeamShape, ...],
+    options: ConvolveOptions,
+    run_options: RunOptions,
+) -> MosaicPlan:
+    """The plan with each input told how its images are convolved as its tiles read them."""
+    inputs = []
+    for item in plan.inputs:
+        paths = list(item.planes)
+        if item.stokes_i_path is not None and item.stokes_i_path not in paths:
+            paths.append(item.stokes_i_path)
+        convolution = input_convolution(
+            native[item.info.path],
+            {path: planned[path] for path in paths},
+            beams,
+            options.convolve_backend,
+        )
+        inputs.append(item._replace(convolution=convolution))
+    margin = max(
+        (max(item.convolution.margins) for item in inputs if item.convolution),
+        default=0,
+    )
+    rows = min((tile[0].stop - tile[0].start for tile in plan.tiles), default=0)
+    strips = (
+        run_options.output_format == "fits" and run_options.fits_writer == "workers"
+    )
+    if strips and margin and rows < 8 * margin:
+        logger.warning(
+            f"Each strip of {rows} rows reads and convolves its inputs {margin} pixels "
+            "beyond it on each side, so most of what is convolved is thrown away. "
+            "Tiles (fits_writer driver) or zarr chunks waste less"
+        )
+    return plan._replace(inputs=inputs)
 
 
 def _convolve_cube(

@@ -41,7 +41,6 @@ if TYPE_CHECKING:
 
     from patchwork.plan import MosaicNames
 
-    from .conftest import ImageFactory
 
 pytestmark = pytest.mark.skipif(
     importlib.util.find_spec("numba") is None, reason="numba is not installed"
@@ -100,19 +99,6 @@ def assert_fused_matches(
         )
         assert_same_mosaic(got, expected)
     return expected
-
-
-@pytest.fixture
-def noisy_images(make_image: ImageFactory) -> list[Path]:
-    """Three overlapping images, one with a patch of blank pixels."""
-    images = [
-        make_image("a.fits", 150.0, -30.0, noise=1e-3, seed=1),
-        make_image("b.fits", 150.5, -29.9, noise=2e-3, seed=2),
-        make_image("c.fits", 150.2, -30.3, noise=1e-3, seed=3),
-    ]
-    with fits.open(images[1], mode="update") as hdul:
-        hdul[0].data[0, 0, 60:75, 80:120] = np.nan
-    return images
 
 
 @pytest.mark.parametrize(

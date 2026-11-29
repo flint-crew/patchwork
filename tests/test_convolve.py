@@ -3,7 +3,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -11,26 +11,34 @@ from astropy.io import fits
 from astropy.wcs import WCS
 from radio_beam import Beams
 from radio_beam.utils import BeamError
-from scipy.fft import next_fast_len
+from scipy.fft import irfft2, next_fast_len, rfft2
 
 from patchwork.convolve import (
     _missing_shares,
     _taper,
+    area_ratio,
     beam_covariance,
     beam_from_covariance,
     check_backend,
     cli,
     common_beam,
+    convolution_kernel,
     convolve_cube,
     convolve_fits,
     convolve_images,
     convolve_to_beam,
+    convolved_channel_beams,
     convolved_name,
+    convolved_weights,
     get_parser,
+    image_convolution,
+    input_convolution,
+    read_convolved,
 )
-from patchwork.io import BeamShape, celestial_wcs
+from patchwork.io import NO_BEAM, BeamShape, celestial_wcs, read_image_info
 from patchwork.mosaic import mosaic
 from patchwork.options import ConvolveOptions, RunOptions
+from patchwork.weights import image_noise_weight
 
 from .conftest import image_header
 
@@ -43,12 +51,6 @@ BACKENDS: tuple[ConvolveBackend, ...] = ("scipy", "rust")
 RETRIED_BEAMS: list[BeamShape | None] = [BeamShape(12, 8, 30), BeamShape(10, 10, 0)]
 has_convolve_rs = importlib.util.find_spec("convolve_rs") is not None
 needs_convolve_rs = pytest.mark.skipif(not has_convolve_rs, reason="needs convolve-rs")
-
-
-@pytest.fixture(params=["scipy", pytest.param("rust", marks=needs_convolve_rs)])
-def backend(request: pytest.FixtureRequest) -> ConvolveBackend:
-    """Each convolution backend."""
-    return cast("ConvolveBackend", request.param)
 
 
 def sky_wcs(cdelt1_sign: int = -1, rotation_deg: float = 0.0) -> WCS:
@@ -557,3 +559,158 @@ def test_tiled_missing_shares_match_the_whole_image() -> None:
         shares.append(share)
     assert all_missing > 0
     np.testing.assert_allclose(shares[1], shares[0], atol=1e-7)
+
+
+def test_convolution_kernel() -> None:
+    """The kernel of two beams, none for the same beam, and a refusal of a beam that does not enclose the other."""
+    pixel_scale = np.diag([-2 / 3600, 2 / 3600])
+    old, new = BeamShape(12, 8, 30), BeamShape(25, 15, -50)
+    kernel = convolution_kernel(old, new, pixel_scale)
+    assert kernel is not None
+    assert (
+        kernel.area_ratio == pytest.approx((25 * 15) / (12 * 8)) == area_ratio(old, new)
+    )
+    assert kernel.reach == int(np.ceil(6.1 * np.sqrt(np.max(kernel.eigenvalues)))) + 1
+    assert not kernel.clipped
+    assert convolution_kernel(old, old, pixel_scale) is None
+    with pytest.raises(ValueError, match="does not enclose"):
+        convolution_kernel(new, old, pixel_scale)
+
+
+def test_convolved_channel_beams_and_weights() -> None:
+    """Channels are left blank as convolve_cube leaves them, and the weights of the others divided by the ratio of the beams' solid angles."""
+    old = (
+        BeamShape(10, 10, 0),
+        None,
+        BeamShape(70, 70, 0),
+        BeamShape(12, 10, 0),
+        NO_BEAM,
+    )
+    targets = (BeamShape(20, 20, 0),) * 4 + (BeamShape(20, 20, 0),)
+    convolved = convolved_channel_beams(
+        old, targets, cutoff_arcsec=60, channels=slice(0, 4)
+    )
+    assert [beam.is_usable() for beam in convolved] == [True, False, False, True, False]
+    assert convolved_weights((4.0,) * 5, old, convolved) == pytest.approx(
+        (1.0, 0.0, 0.0, 4 * 120 / 400, 0.0)
+    )
+
+
+@pytest.mark.parametrize(
+    "region",
+    [
+        (slice(40, 80), slice(50, 90)),
+        (slice(0, 30), slice(50, 90)),
+        (slice(90, 128), slice(100, 128)),
+        (slice(0, 128), slice(0, 128)),
+    ],
+    ids=["interior", "edge", "corner", "whole"],
+)
+@pytest.mark.parametrize("nans", ["none", "near", "beyond"])
+def test_keep_is_the_whole_image_cut_down(
+    region: tuple[slice, slice], nans: str, backend: ConvolveBackend
+) -> None:
+    """Convolving an image and keeping a region of it gives that region of the whole result, edges and NaNs nearby included."""
+    wcs = sky_wcs()
+    old, new = BeamShape(12, 8, 30), BeamShape(30, 25, -20)
+    image = point_sources(wcs, (128, 128), old).astype(np.float32)
+    image += np.random.default_rng(0).normal(0, 1e-3, image.shape).astype(np.float32)
+    rows, cols = region
+    if nans == "near":
+        # Next to the region, within the kernel's reach
+        image[max(rows.start - 6, 0) : rows.start + 2, cols.start : cols.start + 9] = (
+            np.nan
+        )
+    elif nans == "beyond":
+        image[5:12, 5:12] = np.nan
+    whole = convolve_to_beam(image, old, new, wcs.pixel_scale_matrix, backend=backend)
+    kept = convolve_to_beam(
+        image, old, new, wcs.pixel_scale_matrix, backend=backend, keep=region
+    )
+    assert np.array_equal(np.isnan(kept), np.isnan(whole[region]))
+    assert np.allclose(kept, whole[region], rtol=1e-6, atol=1e-7, equal_nan=True)
+
+
+@pytest.mark.parametrize(
+    "region",
+    [
+        (slice(40, 80), slice(50, 90)),
+        (slice(0, 30), slice(50, 90)),
+        (slice(90, 128), slice(100, 128)),
+    ],
+    ids=["interior", "edge", "corner"],
+)
+@pytest.mark.parametrize("rotation_deg", [0.0, 25.0])
+def test_read_convolved_is_a_window_of_the_convolved_image(
+    tmp_path: Path,
+    region: tuple[slice, slice],
+    rotation_deg: float,
+    backend: ConvolveBackend,
+) -> None:
+    """A window read convolved is that window of the image convolved whole, on any grid, near its edges and NaNs."""
+    old, new = BeamShape(12, 8, 30), BeamShape(30, 25, -20)
+    wcs = sky_wcs(rotation_deg=rotation_deg)
+    header = wcs.to_header()
+    header["NAXIS"], header["NAXIS1"], header["NAXIS2"] = 2, 128, 128
+    old.to_header(header)
+    image = point_sources(wcs, (128, 128), old).astype(np.float32)
+    image[60:66, 30:40] = np.nan
+    path = tmp_path / "a.fits"
+    fits.writeto(path, image, header)
+    info = read_image_info(path)
+
+    planned = {path: image_convolution(info, (new,))}
+    convolution = input_convolution(info, planned, (new,), backend)
+    assert convolution is not None
+    got = read_convolved(path, region, slice(0, 1), convolution)
+    whole = convolve_to_beam(
+        image, old, new, info.wcs.pixel_scale_matrix, backend=backend
+    )
+    assert got.shape == (
+        1,
+        region[0].stop - region[0].start,
+        region[1].stop - region[1].start,
+    )
+    assert np.array_equal(np.isnan(got[0]), np.isnan(whole[region]))
+    assert np.allclose(got[0], whole[region], rtol=1e-5, atol=1e-6, equal_nan=True)
+
+
+def test_read_convolved_blanks_and_copies(tmp_path: Path) -> None:
+    """A channel left blank reads as NaN, and one already at its target as it is; an input that changes nowhere needs no convolution."""
+    path = write_beam_image(tmp_path / "a.fits", BeamShape(12, 8, 30))
+    info = read_image_info(path)
+    same = (BeamShape(12, 8, 30),)
+    assert input_convolution(info, {path: image_convolution(info, same)}, same) is None
+    blank = (NO_BEAM,)
+    convolution = input_convolution(info, {path: image_convolution(info, blank)}, blank)
+    assert convolution is not None
+    assert np.all(
+        np.isnan(
+            read_convolved(
+                path, (slice(10, 20), slice(10, 20)), slice(0, 1), convolution
+            )
+        )
+    )
+    with pytest.raises(ValueError, match=r"a\.fits, channel 0: .*does not enclose"):
+        image_convolution(info, (BeamShape(10, 8, 30),))
+
+
+def test_noise_correlated_like_the_beam_rises_by_the_ratio_of_beam_areas() -> None:
+    """Why convolving on the fly divides weights by the ratio of the beams' solid
+    angles: noise that is white noise convolved with an image's beam has its
+    variance raised by that ratio when the image is convolved to a larger beam."""
+    pixel_scale = np.diag([-2 / 3600, 2 / 3600])
+    old, new = BeamShape(12, 10, 30), BeamShape(25, 20, -40)
+    to_pixels = np.linalg.inv(pixel_scale)
+    # Large enough that the noise of the convolved image, correlated over its
+    # wider beam, is measured to about 1%
+    shape = (2048, 2048)
+    white = np.random.default_rng(3).normal(size=shape)
+    taper = _taper(to_pixels @ beam_covariance(old) @ to_pixels.T, shape, np.float64)
+    noise = irfft2(rfft2(white) * taper, s=shape).astype(np.float32)
+    convolved = convolve_to_beam(noise, old, new, pixel_scale)
+    inner = (slice(200, -200), slice(200, -200))
+    ratio = image_noise_weight(noise[inner], stride=1) / image_noise_weight(
+        convolved[inner], stride=1
+    )
+    assert ratio == pytest.approx(area_ratio(old, new), rel=0.03)

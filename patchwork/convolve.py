@@ -13,7 +13,7 @@ import os
 from argparse import ArgumentParser, Namespace
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, get_args
 
 import numpy as np
 import scipy.fft
@@ -31,6 +31,7 @@ from patchwork.io import (
     create_output_fits,
     read_block,
     read_image_info,
+    read_window,
     suffixed_name,
     write_block,
 )
@@ -42,6 +43,8 @@ if TYPE_CHECKING:
     from types import ModuleType
 
     from numpy.typing import NDArray
+
+    from patchwork.io import Slices
 
 ConvolveBackend = Literal["scipy", "rust"]
 
@@ -225,48 +228,53 @@ def _rust_common_beam(
     return BeamShape(found.major_arcsec, found.minor_arcsec, found.pa_deg)
 
 
-def convolve_to_beam(
-    image: NDArray[np.floating],
+def area_ratio(old_beam: BeamShape, new_beam: BeamShape) -> float:
+    """The ratio of the solid angles of two beams, new over old, by which an image in Jy/beam is scaled when it is convolved from one to the other."""
+    return (new_beam.bmaj_arcsec * new_beam.bmin_arcsec) / (
+        old_beam.bmaj_arcsec * old_beam.bmin_arcsec
+    )
+
+
+class ConvolutionKernel(NamedTuple):
+    """The Gaussian that convolves an image from one beam to another, in the image's pixels"""
+
+    difference: NDArray[np.float64]
+    """The covariance of the kernel in pixels, along (x, y)"""
+    eigenvalues: NDArray[np.float64]
+    """The eigenvalues of ``difference``, in pixels squared"""
+    clipped: bool
+    """Whether the new beam fell a hair inside the old one along some axis, so the kernel was clipped to nothing there"""
+    reach: int
+    """The pixels beyond which the kernel holds under 1e-8 of its weight: 6.1 of its sigma"""
+    area_ratio: float
+    """The ratio of the beams' solid angles, by which the image is scaled to stay in Jy/beam"""
+
+
+def convolution_kernel(
     old_beam: BeamShape,
     new_beam: BeamShape,
     pixel_scale_matrix: NDArray[np.float64],
-    cutoff_arcsec: float | None = None,
-    backend: ConvolveBackend = "scipy",
-) -> NDArray[np.floating]:
-    """Convolve an image in Jy/beam from its restoring beam to a larger one.
+) -> ConvolutionKernel | None:
+    """The kernel that convolves an image on a grid from one beam to another, or None where the beams are the same.
 
-    The sky beyond the image's edges and under its NaN or infinite pixels is
-    missing. Each pixel is divided by the share of its kernel that fell on data,
-    and blanked if more than half fell on missing data. The image's own missing
-    pixels stay blank.
+    The kernel is the difference of the beam covariances, in pixels. radio_beam's
+    deconvolve is not used, as it fails when a common beam falls a hair inside an
+    input, which rounding its position angle up can do, and its kernels ignore
+    pixels that are not aligned with the sky.
 
     Args:
-        image (NDArray[np.floating]): The (y, x) image
-        old_beam (BeamShape): The restoring beam of the image
+        old_beam (BeamShape): The beam of the image
         new_beam (BeamShape): The beam to convolve to
         pixel_scale_matrix (NDArray[np.float64]): Degrees (east, north) per (x, y) pixel, e.g. ``WCS.pixel_scale_matrix``
-        cutoff_arcsec (float | None, optional): Blank the whole image if its beam major axis is larger than this. Defaults to None.
-        backend (ConvolveBackend, optional): Convolve with scipy or with convolve-rs (rust). Defaults to "scipy".
 
     Raises:
         ValueError: Raised if the new beam does not enclose the old beam
 
     Returns:
-        NDArray[np.floating]: The convolved image, in the precision of the input
+        ConvolutionKernel | None: The kernel, or None if the beams are the same
     """
-    check_backend(backend)
-    if cutoff_arcsec is not None and old_beam.bmaj_arcsec > cutoff_arcsec:
-        logger.warning(
-            f'Blanking an image whose beam, {old_beam}, is larger than {cutoff_arcsec:g}"'
-        )
-        return np.full_like(image, np.nan)
     if np.allclose(old_beam, new_beam, rtol=1e-9, atol=0):
-        return image.copy()
-
-    # The kernel is the difference of the beam covariances, in pixels. radio_beam's
-    # deconvolve is not used, as it fails when a common beam falls a hair inside an
-    # input, which rounding its position angle up can do, and its kernels ignore
-    # pixels that are not aligned with the sky
+        return None
     to_pixels = np.linalg.inv(pixel_scale_matrix)
     difference = (
         to_pixels
@@ -280,15 +288,68 @@ def convolve_to_beam(
     if np.min(eigenvalues) < -1e-3 * old_size:
         msg = f"Cannot convolve {old_beam} to {new_beam}, which does not enclose it"
         raise ValueError(msg)
-    clipped = np.min(eigenvalues) < 0
+    clipped = bool(np.min(eigenvalues) < 0)
     eigenvalues = np.clip(eigenvalues, 0, None)
-    difference = eigenvectors @ np.diag(eigenvalues) @ eigenvectors.T
+    return ConvolutionKernel(
+        difference=eigenvectors @ np.diag(eigenvalues) @ eigenvectors.T,
+        eigenvalues=eigenvalues,
+        clipped=clipped,
+        reach=int(np.ceil(6.1 * np.sqrt(np.max(eigenvalues)))) + 1,
+        area_ratio=area_ratio(old_beam, new_beam),
+    )
 
+
+def convolve_to_beam(
+    image: NDArray[np.floating],
+    old_beam: BeamShape,
+    new_beam: BeamShape,
+    pixel_scale_matrix: NDArray[np.float64],
+    cutoff_arcsec: float | None = None,
+    backend: ConvolveBackend = "scipy",
+    keep: Slices | None = None,
+) -> NDArray[np.floating]:
+    """Convolve an image in Jy/beam from its restoring beam to a larger one.
+
+    The sky beyond the image's edges and under its NaN or infinite pixels is
+    missing. Each pixel is divided by the share of its kernel that fell on data,
+    and blanked if more than half fell on missing data. The image's own missing
+    pixels stay blank.
+
+    With ``keep``, only that region of the result is wanted and returned, as
+    when the image is a window of a larger one, cut out with a margin around
+    the region. The share of missing data is then found only where it reaches
+    the region, so a region with no missing data within the kernel's reach
+    costs one transform each way.
+
+    Args:
+        image (NDArray[np.floating]): The (y, x) image
+        old_beam (BeamShape): The restoring beam of the image
+        new_beam (BeamShape): The beam to convolve to
+        pixel_scale_matrix (NDArray[np.float64]): Degrees (east, north) per (x, y) pixel, e.g. ``WCS.pixel_scale_matrix``
+        cutoff_arcsec (float | None, optional): Blank the whole image if its beam major axis is larger than this. Defaults to None.
+        backend (ConvolveBackend, optional): Convolve with scipy or with convolve-rs (rust). Defaults to "scipy".
+        keep (Slices | None, optional): The (y, x) region of the result to return. Defaults to None, all of it.
+
+    Raises:
+        ValueError: Raised if the new beam does not enclose the old beam
+
+    Returns:
+        NDArray[np.floating]: The convolved image, or its ``keep`` region, in the precision of the input
+    """
+    check_backend(backend)
+    region = (slice(None), slice(None)) if keep is None else keep
+    if cutoff_arcsec is not None and old_beam.bmaj_arcsec > cutoff_arcsec:
+        logger.warning(
+            f'Blanking an image whose beam, {old_beam}, is larger than {cutoff_arcsec:g}"'
+        )
+        return np.full_like(image[region], np.nan)
+    kernel = convolution_kernel(old_beam, new_beam, pixel_scale_matrix)
+    if kernel is None:
+        return image[region].copy()
+
+    difference = kernel.difference
     real_dtype: type[np.floating] = (
         np.float32 if image.dtype.itemsize <= 4 else np.float64
-    )
-    area_ratio = (new_beam.bmaj_arcsec * new_beam.bmin_arcsec) / (
-        old_beam.bmaj_arcsec * old_beam.bmin_arcsec
     )
     finite = np.isfinite(image)
     has_missing = not np.all(finite)
@@ -300,7 +361,7 @@ def convolve_to_beam(
                 beam_covariance(old_beam)
                 + pixel_scale_matrix @ difference @ pixel_scale_matrix.T
             )
-            if clipped
+            if kernel.clipped
             else new_beam
         )
         data = np.asarray(image, dtype=real_dtype)
@@ -315,16 +376,16 @@ def convolve_to_beam(
             pixel_scale_matrix=np.asarray(pixel_scale_matrix).tolist(),
             # Jy/beam scales by the areas of the beams passed, so a clipped
             # target is scaled here, by the area of the beam asked for
-            bunit="K" if clipped else "Jy/beam",
+            bunit="K" if kernel.clipped else "Jy/beam",
             nan_fraction=NAN_FRACTION,
         )
-        if clipped:
-            convolved *= area_ratio
+        if kernel.clipped:
+            convolved *= kernel.area_ratio
     else:
         ny, nx = image.shape
         # Zeros out to where the kernel holds under 1e-8 of its weight, 6.1 of
         # its sigma, make the circular transforms a linear convolution
-        reach = int(np.ceil(6.1 * np.sqrt(np.max(eigenvalues)))) + 1
+        reach = kernel.reach
         padded = (
             scipy.fft.next_fast_len(ny + reach, real=True),
             scipy.fft.next_fast_len(nx + reach, real=True),
@@ -333,9 +394,9 @@ def convolve_to_beam(
         # on in place
         taper = _taper(difference, padded, real_dtype)
         convolved = _tapered(image, taper, padded, where=finite)
-        convolved *= area_ratio
+        convolved *= kernel.area_ratio
         for block, missing in _missing_shares(
-            finite, has_missing, difference, reach, taper, padded
+            finite, has_missing, difference, reach, taper, padded, keep=keep
         ):
             part = convolved[block]
             if missing is None:
@@ -349,10 +410,12 @@ def convolve_to_beam(
 
     if has_missing:
         convolved[~finite] = np.nan
-        logger.info(
-            f"Blanked {np.mean(np.isnan(convolved)):.1%} of the convolved image"
-        )
-    return np.asarray(convolved, dtype=image.dtype)
+        # A window of an image is one of many, so it is not logged
+        if keep is None:
+            logger.info(
+                f"Blanked {np.mean(np.isnan(convolved)):.1%} of the convolved image"
+            )
+    return np.asarray(convolved[region], dtype=image.dtype)
 
 
 def _taper(
@@ -409,6 +472,7 @@ def _missing_shares(
     taper: NDArray[np.floating],
     padded: tuple[int, int],
     tiled: bool | None = None,
+    keep: Slices | None = None,
 ) -> Iterator[tuple[tuple[slice, slice], NDArray[np.floating] | None]]:
     """The share of each pixel's kernel that falls on missing data, in the blocks of an image that have any.
 
@@ -429,11 +493,22 @@ def _missing_shares(
         taper (NDArray[np.floating]): The kernel's transform for the whole image, padded to ``padded``
         padded (tuple[int, int]): The shape the whole image is padded to
         tiled (bool | None, optional): Whether to tile the image. Defaults to None, tiling where the tiles are much smaller than the image and the kernel is not too narrow.
+        keep (Slices | None, optional): The (y, x) region whose shares are wanted, the others being left out where the image is tiled. Defaults to None, the whole image.
 
     Yields:
         tuple[tuple[slice, slice], NDArray[np.floating] | None]: A block of the image, and the share of each of its pixels, or None where it is all missing data
     """
     ny, nx = finite.shape
+    kept_rows = range(*(slice(None) if keep is None else keep[0]).indices(ny))
+    kept_cols = range(*(slice(None) if keep is None else keep[1]).indices(nx))
+    if keep is not None:
+        # The region has missing data within the kernel's reach only if, grown by
+        # that reach, it goes beyond the image or holds pixels that are not finite
+        top, bottom = kept_rows.start - reach, kept_rows.stop + reach
+        left, right = kept_cols.start - reach, kept_cols.stop + reach
+        on_image = top >= 0 and left >= 0 and bottom <= ny and right <= nx
+        if on_image and (not has_missing or finite[top:bottom, left:right].all()):
+            return
     size = scipy.fft.next_fast_len(max(6 * reach, 128), real=True)
     if tiled is None:
         highest = max(np.max(taper[padded[0] // 2]), np.max(taper[:, -1]))
@@ -445,7 +520,11 @@ def _missing_shares(
     inner = size - 2 * reach
     tile_taper = _taper(difference, (size, size), taper.dtype.type)
     for r0 in range(0, ny, inner):
+        if r0 + inner <= kept_rows.start or r0 >= kept_rows.stop:
+            continue
         for c0 in range(0, nx, inner):
+            if c0 + inner <= kept_cols.start or c0 >= kept_cols.stop:
+                continue
             # The tile's halo, and the part of it on the image
             ra, ca = r0 - reach, c0 - reach
             rows = slice(max(ra, 0), min(ra + size, ny))
@@ -656,6 +735,68 @@ def channel_target_beams(
     )
 
 
+def convolved_channel_beams(
+    old_beams: tuple[BeamShape | None, ...],
+    targets: tuple[BeamShape, ...],
+    cutoff_arcsec: float | None = None,
+    channels: slice | None = None,
+) -> tuple[BeamShape, ...]:
+    """The beam of each channel of an image once it is convolved: its target, or ``NO_BEAM`` where the channel is left blank.
+
+    A channel is left blank where its target is ``NO_BEAM``, where its own beam
+    is unknown, not usable or larger than the cutoff, or where it is outside
+    ``channels``.
+
+    Args:
+        old_beams (tuple[BeamShape | None, ...]): The beam of each channel of the image, where None is unknown
+        targets (tuple[BeamShape, ...]): The beam each channel is convolved to
+        cutoff_arcsec (float | None, optional): Leave blank the channels whose beam major axis is larger than this. Defaults to None.
+        channels (slice | None, optional): The channels that are convolved. Defaults to None, every channel.
+
+    Returns:
+        tuple[BeamShape, ...]: The beam of each channel once convolved
+    """
+    selected = range(*(channels or slice(None)).indices(len(targets)))
+    return tuple(
+        new
+        if channel in selected
+        and old is not None
+        and old.is_usable()
+        and new.is_usable()
+        and (cutoff_arcsec is None or old.bmaj_arcsec <= cutoff_arcsec)
+        else NO_BEAM
+        for channel, (old, new) in enumerate(zip(old_beams, targets, strict=True))
+    )
+
+
+def convolved_weights(
+    weights: tuple[float, ...],
+    old_beams: tuple[BeamShape | None, ...],
+    convolved_beams: tuple[BeamShape | None, ...],
+) -> tuple[float, ...]:
+    """The weight of each channel of an image once it is convolved, from its weight measured at the image's own resolution.
+
+    Convolving an image in Jy/beam to a beam of ``area_ratio`` times the solid
+    angle of its own raises the variance of noise that is correlated as its
+    beam is by that ratio, so each weight is divided by it. A channel left
+    blank has no weight.
+
+    Args:
+        weights (tuple[float, ...]): The weight of each channel at the image's own resolution
+        old_beams (tuple[BeamShape | None, ...]): The beam of each channel of the image
+        convolved_beams (tuple[BeamShape | None, ...]): The beam of each channel once convolved, as ``convolved_channel_beams`` gives
+
+    Returns:
+        tuple[float, ...]: The weight of each channel once convolved
+    """
+    return tuple(
+        weight / area_ratio(old, new)
+        if old is not None and new is not None and new.is_usable()
+        else 0.0
+        for weight, old, new in zip(weights, old_beams, convolved_beams, strict=True)
+    )
+
+
 def convolve_cube(
     path: str | Path,
     beams: tuple[BeamShape, ...],
@@ -696,22 +837,16 @@ def convolve_cube(
     check_output_fits(output_path, overwrite=overwrite, input_fits=[path])
     selected = range(*(channels or slice(None)).indices(info.n_channels))
 
-    new_beams = []
-    for channel, (old, new) in enumerate(zip(info.channel_beams, beams, strict=True)):
-        usable = (
-            channel in selected
-            and old is not None
-            and old.is_usable()
-            and new.is_usable()
-            and (cutoff_arcsec is None or old.bmaj_arcsec <= cutoff_arcsec)
-        )
-        new_beams.append(new if usable else NO_BEAM)
-        if not usable and channel in selected:
+    new_beams = convolved_channel_beams(
+        info.channel_beams, beams, cutoff_arcsec, channels
+    )
+    for channel in selected:
+        if not new_beams[channel].is_usable():
             logger.debug(f"Leaving channel {channel} of {path} blank")
 
     header = info.header.copy()
     header["HISTORY"] = "Convolved to a common beam by patchwork"
-    create_output_fits(output_path, header, tuple(new_beams))
+    create_output_fits(output_path, header, new_beams)
     pixel_scale_matrix = celestial_wcs(info.header).pixel_scale_matrix
     with fits.open(output_path, mode="update", memmap=True) as hdul:
         hdu = hdul[0]
@@ -744,6 +879,183 @@ def convolve_cube(
                 convolve_channel(channel)
     logger.info(f"Written {output_path}")
     return output_path
+
+
+CONVOLUTION_MARGIN = 16
+"""The fewest pixels read around a window that is convolved on the fly. A kernel under a pixel wide rings beyond its reach: 16 pixels away, by about 6e-4 of the image's peak."""
+
+
+class InputConvolution(NamedTuple):
+    """How the images of an input are convolved to their target beams as its tiles read them, by ``read_convolved``"""
+
+    shape: tuple[int, int]
+    """The (ny, nx) shape of the images"""
+    pixel_scale_matrix: NDArray[np.float64]
+    """Degrees (east, north) per (x, y) pixel of the images"""
+    targets: tuple[BeamShape, ...]
+    """The beam each channel is convolved to"""
+    old_beams: dict[Path, tuple[BeamShape, ...]]
+    """The beam of each channel of each image, or ``NO_BEAM`` where the channel is left blank"""
+    margins: tuple[int, ...]
+    """The pixels read around a window for each channel, 0 where no image changes"""
+    backend: ConvolveBackend = "scipy"
+    """Convolve with scipy, or with convolve-rs"""
+
+
+def image_convolution(
+    info: ImageInfo,
+    targets: tuple[BeamShape, ...],
+    cutoff_arcsec: float | None = None,
+    channels: slice | None = None,
+) -> tuple[tuple[BeamShape, ...], tuple[int, ...]]:
+    """How each channel of an image is convolved on the fly: from its beam, or left blank (``NO_BEAM``), and the margin read around a window for it.
+
+    The channels are left blank as ``convolve_cube`` leaves them, and the kernel
+    of each of the others is found, so a target that does not enclose a beam is
+    found before any tile is made.
+
+    Args:
+        info (ImageInfo): The image
+        targets (tuple[BeamShape, ...]): The beam each channel is convolved to
+        cutoff_arcsec (float | None, optional): Leave blank the channels whose beam major axis is larger than this. Defaults to None.
+        channels (slice | None, optional): The channels that are convolved. Defaults to None, every channel.
+
+    Raises:
+        ValueError: Raised if a target does not enclose the beam of its channel
+
+    Returns:
+        tuple[tuple[BeamShape, ...], tuple[int, ...]]: The beam of each channel, or ``NO_BEAM`` where it is left blank, and the margin of each channel, 0 where it does not change
+    """
+    convolved = convolved_channel_beams(
+        info.channel_beams, targets, cutoff_arcsec, channels
+    )
+    kernels: dict[tuple[BeamShape, BeamShape], ConvolutionKernel | None] = {}
+    old_beams: list[BeamShape] = []
+    margins: list[int] = []
+    for channel, (old, new) in enumerate(
+        zip(info.channel_beams, convolved, strict=True)
+    ):
+        if old is None or not new.is_usable():
+            old_beams.append(NO_BEAM)
+            margins.append(0)
+            continue
+        if (old, new) not in kernels:
+            try:
+                kernels[old, new] = convolution_kernel(
+                    old, new, info.wcs.pixel_scale_matrix
+                )
+            except ValueError as error:
+                msg = f"{info.path}, channel {channel}: {error}"
+                raise ValueError(msg) from error
+        kernel = kernels[old, new]
+        old_beams.append(old)
+        margins.append(0 if kernel is None else max(kernel.reach, CONVOLUTION_MARGIN))
+    return tuple(old_beams), tuple(margins)
+
+
+def input_convolution(
+    info: ImageInfo,
+    planned: dict[Path, tuple[tuple[BeamShape, ...], tuple[int, ...]]],
+    targets: tuple[BeamShape, ...],
+    backend: ConvolveBackend = "scipy",
+) -> InputConvolution | None:
+    """How the images of an input are convolved on the fly, or None where none of them changes.
+
+    Args:
+        info (ImageInfo): The first image of the input, whose grid its images share
+        planned (dict[Path, tuple[tuple[BeamShape, ...], tuple[int, ...]]]): ``image_convolution`` of each image of the input, by its path
+        targets (tuple[BeamShape, ...]): The beam each channel is convolved to
+        backend (ConvolveBackend, optional): Convolve with scipy or with convolve-rs (rust). Defaults to "scipy".
+
+    Returns:
+        InputConvolution | None: How the images are convolved, or None if no channel of any of them changes
+    """
+    margins = tuple(
+        max(channel)
+        for channel in zip(*(margins for _, margins in planned.values()), strict=True)
+    )
+    blank = any(not beam.is_usable() for beams, _ in planned.values() for beam in beams)
+    if not any(margins) and not blank:
+        return None
+    return InputConvolution(
+        shape=info.shape,
+        pixel_scale_matrix=info.wcs.pixel_scale_matrix,
+        targets=targets,
+        old_beams={path: beams for path, (beams, _) in planned.items()},
+        margins=margins,
+        backend=backend,
+    )
+
+
+def read_convolved(
+    path: str | Path,
+    region: Slices,
+    channels: slice,
+    convolution: InputConvolution,
+    out: NDArray[np.floating] | None = None,
+) -> NDArray[np.floating]:
+    """Read a region of some channels of an image convolved to their target beams, as reading the cube ``convolve_cube`` writes would.
+
+    The region is read with the margin of its channels around it, as far as the
+    image goes, and each channel is convolved and cut back to the region. The
+    region is then far enough from every side of what is read, but the image's
+    own edges, that the kernel does not reach beyond it.
+
+    Args:
+        path (str | Path): The image, one of those ``convolution`` describes
+        region (Slices): The (y, x) region to read
+        channels (slice): The channels to read
+        convolution (InputConvolution): How the images of the input are convolved
+        out (NDArray[np.floating] | None, optional): The (channel, y, x) array the region is read into. Defaults to None, a new float32 one.
+
+    Returns:
+        NDArray[np.floating]: ``out``, NaN in the channels left blank
+    """
+    old_beams = convolution.old_beams[Path(path)]
+    channel_range = range(*channels.indices(len(convolution.targets)))
+    rows, cols = region
+    if out is None:
+        out = np.empty(
+            (len(channel_range), rows.stop - rows.start, cols.stop - cols.start),
+            dtype=np.float32,
+        )
+    margin = max((convolution.margins[channel] for channel in channel_range), default=0)
+    ny, nx = convolution.shape
+    grown = (
+        slice(max(rows.start - margin, 0), min(rows.stop + margin, ny)),
+        slice(max(cols.start - margin, 0), min(cols.stop + margin, nx)),
+    )
+    keep = (
+        slice(rows.start - grown[0].start, rows.stop - grown[0].start),
+        slice(cols.start - grown[1].start, cols.stop - grown[1].start),
+    )
+    block = read_window(
+        path,
+        grown,
+        slice(channel_range.start, channel_range.stop),
+        out=np.empty(
+            (
+                len(channel_range),
+                grown[0].stop - grown[0].start,
+                grown[1].stop - grown[1].start,
+            ),
+            dtype=np.float32,
+        ),
+    )
+    for index, channel in enumerate(channel_range):
+        old = old_beams[channel]
+        if not old.is_usable():
+            out[index] = np.nan
+            continue
+        out[index] = convolve_to_beam(
+            block[index],
+            old,
+            convolution.targets[channel],
+            convolution.pixel_scale_matrix,
+            backend=convolution.backend,
+            keep=keep,
+        )
+    return out
 
 
 def get_parser(parser: ArgumentParser | None = None) -> ArgumentParser:

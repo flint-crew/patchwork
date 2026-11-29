@@ -62,6 +62,11 @@ weight.
    channels can share a directory. The convolved cubes are deleted afterwards
    unless `--keep-convolved` is given.
 
+   With `--convolve-on-the-fly` no convolved cube is written. Each tile instead
+   convolves the windows it reads, by the same rules, and each cube's noise is
+   measured at its own resolution and scaled to its target beams (see
+   [convolution](convolution.md)).
+
 2. Weights are read, or measured from the noise of each channel.
 3. Planning. The frame is fitted or taken from a reference cube, and trimmed to
    where the beams contribute.

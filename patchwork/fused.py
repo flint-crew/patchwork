@@ -32,6 +32,7 @@ import numpy as np
 
 from patchwork import fused_kernels as kernels
 from patchwork.combine import TileSums
+from patchwork.convolve import read_convolved
 from patchwork.coordinates import east_north, map_to_input, tile_coordinates
 from patchwork.frame import tile_region
 from patchwork.io import read_window
@@ -106,18 +107,28 @@ inputs onto it; the two balance at about 10 kernel threads of 16.
 """
 
 
-def split_threads(threads: int, requested: int) -> tuple[int, int]:
+CONVOLVING_KERNEL_SHARE = 1 / 2
+"""The share of a tile's threads that run the kernels by default when its readers also convolve its inputs.
+
+Convolving a 1024-pixel tile's 6 inputs of 4 images over 16 channels takes
+about 2.7 s of thread time, about as long as the kernels take to add them.
+"""
+
+
+def split_threads(
+    threads: int, requested: int, share: float = KERNEL_SHARE
+) -> tuple[int, int]:
     """How many of a tile's ``threads`` run the kernels, and how many read the inputs.
 
     ``requested`` is ``ResampleOptions.kernel_threads``: a count below
-    ``threads`` is used as given, and 0 picks ``KERNEL_SHARE`` of the threads
-    for the kernels when there are at least four. With fewer, or ``requested``
-    at least ``threads``, every thread does both.
+    ``threads`` is used as given, and 0 picks ``share`` of the threads for the
+    kernels when there are at least four. With fewer, or ``requested`` at least
+    ``threads``, every thread does both.
     """
     if 0 < requested < threads:
         return requested, threads - requested
     if requested == 0 and threads >= 4:
-        in_kernels = max(1, round(threads * KERNEL_SHARE))
+        in_kernels = max(1, round(threads * share))
         return in_kernels, threads - in_kernels
     return threads, threads
 
@@ -244,6 +255,8 @@ class _Timing:
         """Seconds of thread time reading inputs"""
         self.read_bytes = 0
         """Bytes read from the inputs"""
+        self.convolving = 0.0
+        """Seconds of thread time reading and convolving inputs that are convolved on the fly"""
         self.waiting = 0.0
         """Seconds the tile waited for an input to be read"""
         self.adding = 0.0
@@ -274,6 +287,11 @@ class _Timing:
             f"waited {self.waiting:.1f} s for inputs, added {self.inputs} in {self.adding:.1f} s, "
             f"finalised in {self.finalising:.1f} s; the threads spent {self.finding:.1f} s finding inputs "
             f"and {self.reading:.1f} s reading {self.read_bytes / 2**20:.0f} MB of them"
+            + (
+                f", the readers {self.convolving:.1f} s reading and convolving them"
+                if self.convolving
+                else ""
+            )
         )
 
 
@@ -335,12 +353,16 @@ def _read_input(
     ]
 
     def read(index: int, run: slice) -> None:
-        read_window(
-            paths[index],
-            window,
-            slice(first + run.start, first + run.stop),
-            out=blocks[index, run],
+        channel_run = slice(first + run.start, first + run.stop)
+        if item.convolution is None:
+            read_window(paths[index], window, channel_run, out=blocks[index, run])
+            return
+        started = time.perf_counter()
+        read_convolved(
+            paths[index], window, channel_run, item.convolution, out=blocks[index, run]
         )
+        if timing is not None:
+            timing.add("convolving", time.perf_counter() - started)
 
     found = time.perf_counter()
     if readers is None:
@@ -539,7 +561,12 @@ def mosaic_tile_fused(
     channels = channels or slice(0, 1)
     channel_range = range(channels.start or 0, channels.stop)
     threads = kernel_threads(options.resample.tile_threads)
-    in_kernels, reading = split_threads(threads, options.resample.kernel_threads)
+    convolving = any(item.convolution is not None for item in inputs)
+    in_kernels, reading = split_threads(
+        threads,
+        options.resample.kernel_threads,
+        CONVOLVING_KERNEL_SHARE if convolving else KERNEL_SHARE,
+    )
     timing = _Timing()
 
     coordinates = tile_coordinates(

@@ -89,6 +89,37 @@ def test_pipeline_convolves(
     assert (tmp_path / "a.conv.fits").exists()
 
 
+def test_pipeline_convolves_on_the_fly(
+    make_image: ImageFactory, tmp_path: Path, client: Client
+) -> None:
+    """The workers convolve each input as they read it, as the convolved files would have it, and write no files beside the inputs."""
+    images = [
+        make_image("a.fits", 150.0, -30.0, size=80),
+        make_image("b.fits", 150.2, -30.0, size=80),
+    ]
+    with fits.open(images[1], mode="update") as hdul:
+        hdul[0].header["BMAJ"] = 0.012
+
+    options = MosaicOptions(weight=WeightOptions(image_weight="none"))
+    names = [
+        run_pipeline(
+            images,
+            tmp_path / name,
+            client=client,
+            options=options,
+            run_options=RunOptions(convolve="natural", convolve_on_the_fly=on_the_fly),
+        )
+        for name, on_the_fly in (("fly", True), ("files", False))
+    ]
+    assert not list(tmp_path.glob("*.conv.fits"))
+    assert (
+        fits.getheader(names[0].image)["BMAJ"] == fits.getheader(names[1].image)["BMAJ"]
+    )
+    got, expected = fits.getdata(names[0].image), fits.getdata(names[1].image)
+    assert np.array_equal(np.isnan(got), np.isnan(expected))
+    assert np.allclose(got, expected, atol=1e-3 * np.nanmax(expected), equal_nan=True)
+
+
 def test_cluster_from_spec(tmp_path: Path) -> None:
     spec_path = tmp_path / "cluster.yaml"
     spec_path.write_text(

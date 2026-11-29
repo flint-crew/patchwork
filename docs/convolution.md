@@ -90,3 +90,52 @@ inputs are removed once the mosaic is made, unless `--keep-convolved`.
 ```bash
 patchwork mosaic beam*.fits --convolve natural --output-base field
 ```
+
+## Convolving on the fly
+
+By default every input is first convolved into a file beside it, which the tiles
+then read. These files are as large as the inputs: for a full cube mosaic,
+terabytes written and read back. With `--convolve-on-the-fly`
+(`RunOptions.convolve_on_the_fly`) nothing is written. Each tile reads the
+window of each input it needs, with a margin around it, convolves each channel
+of that, and keeps the window.
+
+```bash
+patchwork mosaic beam*.fits --convolve natural --convolve-on-the-fly --output-base field
+```
+
+- **The margin** is the kernel's reach, but at least 16 pixels. A pixel of the
+  window is then far enough from every side of what was read, but the image's
+  own edges, that its kernel does not reach beyond. So the window is as the
+  convolved file would have it.
+  - A kernel well wider than a pixel agrees with the convolved file to float32
+    round-off.
+  - A kernel under a pixel wide, as `natural` gives the input whose beam sets a
+    channel's common beam, rings beyond its reach. Its windows agree with the
+    file to about 6e-4 of the image's peak on an image with much power near the
+    highest frequencies. A well-sampled image has little such power, and agrees
+    far closer.
+- **Blanking** follows the same rules as the convolved files: the channels left
+  blank (above `--beam-cutoff-arcsec`, with no beam, or outside `--channels`),
+  and the pixels blanked near the edges and NaNs. A target that does not enclose
+  an input's beam is refused before any work.
+- **The backend** is the one `--convolve-backend` chooses. Without NaNs nearby,
+  a window costs scipy one FFT each way: the share of missing data is found only
+  where it reaches the window. convolve-rs also corrects the window's own edges,
+  which are then thrown away. On one thread convolve-rs takes about twice as
+  long as scipy for a tile-sized window, and gains its speed from its own
+  threads, which are sized to the tile's reading threads (see
+  [performance](performance.md)).
+- **The noise** of each input is measured at its own resolution, and its weight
+  divided by the ratio of the beams' solid angles,
+  `(bmaj x bmin)_target / (bmaj x bmin)_input`. That ratio is how far
+  convolution raises the variance of noise that is correlated as the input's
+  beam is. Real noise is correlated by the dirty beam and the weighting of the
+  visibilities, so the ratio is approximate. It differs little between inputs
+  mosaicked to one beam, so mostly the absolute noise image is affected. Weights
+  from `--weights` logs or images are used as given, as they are when the inputs
+  are convolved into files.
+
+Convolving into files stays the default. It gives the convolved inputs to look
+at (`--keep-convolved`). It also measures each input's noise after convolution,
+which tests the ratio above against real data.

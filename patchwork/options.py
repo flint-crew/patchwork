@@ -130,7 +130,9 @@ class RunOptions(BaseOptions):
     tasks_in_flight: int | None = None
     """Most tiles made at once. The process writing a FITS mosaic holds each finished tile until it is written, so this bounds its memory, with ``fits_buffer_mb``: if None, twice the number of tasks the executor runs at once. Where the workers write the mosaic (``fits_writer`` ``workers``, or zarr) nothing is held, and None queues every tile, so an adaptive dask cluster sees all the work and grows to its maximum"""
     convolve: Literal["none", "natural", "total"] = "none"
-    """Convolve the inputs to a common beam first: each channel to the smallest beam that encloses that channel of every input (``natural``), or every channel to one beam (``total``). For images, which have one channel, the two are the same"""
+    """Convolve the inputs to a common beam first: each channel to the smallest beam that encloses that channel of every input (``natural``), or every channel to one beam (``total``). For images, which have one channel, the two are the same. The inputs are convolved into files beside them, unless ``convolve_on_the_fly``"""
+    convolve_on_the_fly: bool = False
+    """With ``convolve``, convolve each input as the tiles read it, a window at a time, instead of first writing a convolved copy of each input and reading that. Nothing is written beside the inputs. The noise of each input is measured at its own resolution and scaled to its target beam, by the ratio of the beams' solid angles, as for noise correlated like the beam"""
     output_format: Literal["fits", "zarr"] = "fits"
     """Write the mosaic as FITS, or as zarr stores (one (channel, y, x) array per image, as rm-lite reads them)"""
     fits_writer: Literal["driver", "workers"] = "driver"
@@ -140,7 +142,7 @@ class RunOptions(BaseOptions):
     zarr_chunk: int = 256
     """Size in pixels of the square chunks of zarr output. Each is made over every channel by one task"""
     keep_convolved: bool = False
-    """Keep the convolved inputs, which are otherwise removed once the mosaic is made"""
+    """Keep the convolved inputs, which are otherwise removed once the mosaic is made. There are none to keep with ``convolve_on_the_fly``"""
 
 
 class ConvolveOptions(BaseOptions):
