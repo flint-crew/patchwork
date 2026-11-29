@@ -48,6 +48,8 @@ if TYPE_CHECKING:
 
 ConvolveBackend = Literal["scipy", "rust"]
 
+RINGING = 1e-5
+"""A kernel whose transform is above this at the highest frequencies rings: under about 1.5 pixels of sigma along some axis, its transform is cut off at the Nyquist frequency while still large, so its tails fall slowly, as about one over the distance. Beyond its reach it then shifts pixels near any sharp edge, such as the edge of the image or of its NaNs"""
 NAN_FRACTION = 0.5
 """A convolved pixel with more than this share of its kernel on missing data is blanked"""
 MISSING_ROUND_OFF = 1e-8
@@ -248,6 +250,8 @@ class ConvolutionKernel(NamedTuple):
     """The pixels beyond which the kernel holds under 1e-8 of its weight: 6.1 of its sigma"""
     area_ratio: float
     """The ratio of the beams' solid angles, by which the image is scaled to stay in Jy/beam"""
+    rings: bool
+    """Whether the kernel's transform is above ``RINGING`` at the highest frequencies, so that it rings beyond its reach"""
 
 
 def convolution_kernel(
@@ -290,12 +294,17 @@ def convolution_kernel(
         raise ValueError(msg)
     clipped = bool(np.min(eigenvalues) < 0)
     eigenvalues = np.clip(eigenvalues, 0, None)
+    difference = eigenvectors @ np.diag(eigenvalues) @ eigenvectors.T
+    # The transform along the Nyquist row and column of a small grid
+    taper = _taper(difference, (64, 64), np.float64)
+    highest = max(np.max(taper[32]), np.max(taper[:, -1]))
     return ConvolutionKernel(
-        difference=eigenvectors @ np.diag(eigenvalues) @ eigenvectors.T,
+        difference=difference,
         eigenvalues=eigenvalues,
         clipped=clipped,
         reach=int(np.ceil(6.1 * np.sqrt(np.max(eigenvalues)))) + 1,
         area_ratio=area_ratio(old_beam, new_beam),
+        rings=bool(highest >= RINGING),
     )
 
 
@@ -512,7 +521,7 @@ def _missing_shares(
     size = scipy.fft.next_fast_len(max(6 * reach, 128), real=True)
     if tiled is None:
         highest = max(np.max(taper[padded[0] // 2]), np.max(taper[:, -1]))
-        tiled = 8 * size <= 2 * min(ny, nx) and highest < 1e-5
+        tiled = 8 * size <= 2 * min(ny, nx) and highest < RINGING
     if not tiled:
         yield (slice(None), slice(None)), _tapered(~finite, taper, padded, fill=1.0)
         return
@@ -881,8 +890,17 @@ def convolve_cube(
     return output_path
 
 
-CONVOLUTION_MARGIN = 16
-"""The fewest pixels read around a window that is convolved on the fly. A kernel under a pixel wide rings beyond its reach: 16 pixels away, by about 6e-4 of the image's peak."""
+CONVOLUTION_MARGIN = 64
+"""The fewest pixels read around a window that is convolved on the fly with a kernel that rings (see ``RINGING``).
+
+The window's own edges cut through the sky, and such a kernel's slowly falling
+tails carry the cut into the window. On ASKAP-like images (beams of 5 or 6
+pixels), the worst error over many windows was about 8e-4 of the brightest
+source at a cut with 16 pixels, 3.5e-4 with 32 and 1e-4 with 64. In ``natural``
+mode it is mostly the input that sets each channel's common beam whose kernel
+rings, so the margin costs little. A kernel that does not ring agrees with the
+whole image to float32 round-off with its reach alone.
+"""
 
 
 class InputConvolution(NamedTuple):
@@ -949,7 +967,12 @@ def image_convolution(
                 raise ValueError(msg) from error
         kernel = kernels[old, new]
         old_beams.append(old)
-        margins.append(0 if kernel is None else max(kernel.reach, CONVOLUTION_MARGIN))
+        if kernel is None:
+            margins.append(0)
+        elif kernel.rings:
+            margins.append(max(kernel.reach, CONVOLUTION_MARGIN))
+        else:
+            margins.append(kernel.reach)
     return tuple(old_beams), tuple(margins)
 
 

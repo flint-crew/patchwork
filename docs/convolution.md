@@ -104,17 +104,19 @@ of that, and keeps the window.
 patchwork mosaic beam*.fits --convolve natural --convolve-on-the-fly --output-base field
 ```
 
-- **The margin** is the kernel's reach, but at least 16 pixels. A pixel of the
-  window is then far enough from every side of what was read, but the image's
-  own edges, that its kernel does not reach beyond. So the window is as the
-  convolved file would have it.
-  - A kernel well wider than a pixel agrees with the convolved file to float32
-    round-off.
-  - A kernel under a pixel wide, as `natural` gives the input whose beam sets a
-    channel's common beam, rings beyond its reach. Its windows agree with the
-    file to about 6e-4 of the image's peak on an image with much power near the
-    highest frequencies. A well-sampled image has little such power, and agrees
-    far closer.
+- **The margin** is the kernel's reach (6.1 of its sigma). A pixel of the window
+  is then far enough from every side of what was read, but the image's own
+  edges, that its kernel does not reach beyond. So the window is as the
+  convolved file would have it, to float32 round-off.
+- **A kernel that rings** is read with a margin of 64 pixels instead. A kernel
+  under about 1.5 pixels of sigma along some axis is cut off at the highest
+  frequency the pixels hold while it is still large there, so its tails fall
+  slowly, as about one over the distance. `natural` gives such a kernel to the
+  input whose beam sets a channel's common beam, which needs only a little more.
+  The edges of a window cut through the sky, and those tails carry the cut into
+  the window. On ASKAP-like images the worst difference from the convolved file,
+  over many windows, was about 1e-4 of the brightest source at a cut with 64
+  pixels, against 3.5e-4 with 32 and 8e-4 with 16.
 - **Blanking** follows the same rules as the convolved files: the channels left
   blank (above `--beam-cutoff-arcsec`, with no beam, or outside `--channels`),
   and the pixels blanked near the edges and NaNs. A target that does not enclose

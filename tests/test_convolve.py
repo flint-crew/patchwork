@@ -14,6 +14,7 @@ from radio_beam.utils import BeamError
 from scipy.fft import irfft2, next_fast_len, rfft2
 
 from patchwork.convolve import (
+    CONVOLUTION_MARGIN,
     _missing_shares,
     _taper,
     area_ratio,
@@ -714,3 +715,19 @@ def test_noise_correlated_like_the_beam_rises_by_the_ratio_of_beam_areas() -> No
         convolved[inner], stride=1
     )
     assert ratio == pytest.approx(area_ratio(old, new), rel=0.03)
+
+
+def test_margin_is_wider_for_a_kernel_that_rings(tmp_path: Path) -> None:
+    """A window is read with the kernel's reach, or with a wider margin where the kernel is under about 1.5 pixels of sigma along some axis, and rings."""
+    path = write_beam_image(tmp_path / "a.fits", BeamShape(12, 8, 30))
+    info = read_image_info(path)
+    pixel_scale = info.wcs.pixel_scale_matrix
+    wide, narrow = BeamShape(30, 25, -20), BeamShape(12.1, 8.1, 30)
+    wide_kernel = convolution_kernel(BeamShape(12, 8, 30), wide, pixel_scale)
+    narrow_kernel = convolution_kernel(BeamShape(12, 8, 30), narrow, pixel_scale)
+    assert wide_kernel is not None
+    assert narrow_kernel is not None
+    assert not wide_kernel.rings
+    assert narrow_kernel.rings
+    assert image_convolution(info, (wide,))[1] == (wide_kernel.reach,)
+    assert image_convolution(info, (narrow,))[1] == (CONVOLUTION_MARGIN,)

@@ -178,14 +178,16 @@ the threads busier: use a `tile_size` of 1024 or 2048 with many threads.
 With `--convolve-on-the-fly` (see [convolution](convolution.md)) no convolved
 copy of an input is written or read back: about 4 TB for each Stokes of a full
 RACS cube mosaic. Each tile instead reads each input's window with a margin of
-at least 16 pixels, and convolves it in the threads that read it.
+its kernel's reach, or 64 pixels for a kernel that rings, and convolves it in
+the threads that read it.
 
-- **Work.** The margin is read and convolved again by each tile it borders. With
-  a 16-pixel margin that is about 6% more for 1024-pixel tiles, 13% for 512, and
-  27% for zarr chunks of 256; a wider kernel's margin costs more.
-  `--fits-writer workers` makes strips only a few rows high, which can convolve
-  several times what they keep, so patchwork warns of it; tiles or zarr chunks
-  waste less.
+- **Work.** The margin is read and convolved again by each tile it borders. A
+  reach of 16 pixels is about 6% more for 1024-pixel tiles, 13% for 512, and 27%
+  for zarr chunks of 256. The 64 pixels of a kernel that rings are 27% more for
+  1024-pixel tiles, but in `natural` mode that is mostly the one input that sets
+  each channel's common beam. `--fits-writer workers` makes strips only a few
+  rows high, which can convolve several times what they keep, so patchwork warns
+  of it; tiles or zarr chunks waste less.
 - **Threads.** The convolution joins the reading, so a fused tile that convolves
   gives its kernels half its threads, rather than 5 of 8, and the other half
   read and convolve. `--kernel-threads` sets the split. Convolving a 1024-pixel
