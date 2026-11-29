@@ -38,6 +38,7 @@ from capn_crunch import add_options_to_parser, create_options_from_parser
 
 from patchwork.convolve import (
     ConvolveBackend,
+    ImageConvolution,
     channel_target_beams,
     check_backend,
     convolve_cube,
@@ -333,7 +334,7 @@ def mosaic(
     convolved: list[Path] = []
     # On the fly: each image as it is read, and how each is convolved
     native: dict[Path, ImageInfo] = {}
-    planned: dict[Path, tuple[tuple[BeamShape, ...], tuple[int, ...]]] = {}
+    planned: dict[Path, ImageConvolution] = {}
     if run_options.convolve == "none" and run_options.convolve_on_the_fly:
         logger.warning(
             "convolve_on_the_fly does nothing, as convolve is none, so nothing is convolved"
@@ -528,7 +529,7 @@ def _as_convolved(
 def _convolve_on_the_fly(
     plan: MosaicPlan,
     native: dict[Path, ImageInfo],
-    planned: dict[Path, tuple[tuple[BeamShape, ...], tuple[int, ...]]],
+    planned: dict[Path, ImageConvolution],
     beams: tuple[BeamShape, ...],
     options: ConvolveOptions,
     run_options: RunOptions,

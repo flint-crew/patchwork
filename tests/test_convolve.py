@@ -731,3 +731,56 @@ def test_margin_is_wider_for_a_kernel_that_rings(tmp_path: Path) -> None:
     assert narrow_kernel.rings
     assert image_convolution(info, (wide,))[1] == (wide_kernel.reach,)
     assert image_convolution(info, (narrow,))[1] == (CONVOLUTION_MARGIN,)
+
+
+def test_window_is_faded_where_it_cuts_through_a_source(tmp_path: Path) -> None:
+    """A source cut by the edge of what is read does not ring into the region, for a kernel that rings.
+
+    Cut sharply, the source would leave about 1e-4 of its peak in the region.
+    """
+    old, new = BeamShape(15.5, 12.5, 60), BeamShape(15.7, 13.6, 52.05)
+    size = 400
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ["RA---SIN", "DEC--SIN"]
+    wcs.wcs.crval = [150.0, -30.0]
+    wcs.wcs.cdelt = [-2.5 / 3600, 2.5 / 3600]
+    wcs.wcs.crpix = [201, 201]
+    wcs.wcs.set()
+    kernel = convolution_kernel(old, new, wcs.pixel_scale_matrix)
+    assert kernel is not None
+    assert kernel.rings
+
+    to_pixels = np.linalg.inv(wcs.pixel_scale_matrix)
+    inverse = np.linalg.inv(to_pixels @ beam_covariance(old) @ to_pixels.T)
+    y, x = np.mgrid[:size, :size]
+
+    def source(y0: float, x0: float, flux: float) -> np.ndarray:
+        offset = np.stack([x - x0, y - y0])
+        return np.asarray(
+            flux
+            * np.exp(-0.5 * np.einsum("i...,ij,j...->...", offset, inverse, offset))
+        )
+
+    region = (slice(180, 260), slice(160, 240))
+    # Sources on the top and left edges of what is read, and one in the region
+    image = (
+        source(180 - CONVOLUTION_MARGIN, 200, 1.0)
+        + source(220, 160 - CONVOLUTION_MARGIN, 0.7)
+        + source(220, 200, 0.5)
+    ).astype(np.float32)
+    header = wcs.to_header()
+    header["NAXIS"], header["NAXIS1"], header["NAXIS2"] = 2, size, size
+    old.to_header(header)
+    path = tmp_path / "a.fits"
+    fits.writeto(path, image, header)
+    info = read_image_info(path)
+
+    convolution = input_convolution(
+        info, {path: image_convolution(info, (new,))}, (new,)
+    )
+    assert convolution is not None
+    assert convolution.margins == (CONVOLUTION_MARGIN,)
+    assert convolution.reaches == (kernel.reach,)
+    got = read_convolved(path, region, slice(0, 1), convolution)[0]
+    whole = convolve_to_beam(image, old, new, info.wcs.pixel_scale_matrix)
+    assert np.max(np.abs(got - whole[region])) < 2e-6

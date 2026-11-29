@@ -113,10 +113,12 @@ patchwork mosaic beam*.fits --convolve natural --convolve-on-the-fly --output-ba
   frequency the pixels hold while it is still large there, so its tails fall
   slowly, as about one over the distance. `natural` gives such a kernel to the
   input whose beam sets a channel's common beam, which needs only a little more.
-  The edges of a window cut through the sky, and those tails carry the cut into
-  the window. On ASKAP-like images the worst difference from the convolved file,
-  over many windows, was about 1e-4 of the brightest source at a cut with 64
-  pixels, against 3.5e-4 with 32 and 8e-4 with 16.
+  The edges of a window cut through the sky, and those tails would carry a sharp
+  cut into the window. So beyond the kernel's reach of the pixels kept, the
+  window is faded smoothly to nothing at each edge that cuts through the sky,
+  which leaves the tails almost nothing to carry. On ASKAP-like images the worst
+  difference from the convolved file, over many windows, was about 4e-6 of the
+  brightest source with 64 pixels. Cut sharply, without the fade, it was 1e-4.
 - **Blanking** follows the same rules as the convolved files: the channels left
   blank (above `--beam-cutoff-arcsec`, with no beam, or outside `--channels`),
   and the pixels blanked near the edges and NaNs. A target that does not enclose

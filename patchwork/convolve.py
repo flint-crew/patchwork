@@ -894,12 +894,15 @@ CONVOLUTION_MARGIN = 64
 """The fewest pixels read around a window that is convolved on the fly with a kernel that rings (see ``RINGING``).
 
 The window's own edges cut through the sky, and such a kernel's slowly falling
-tails carry the cut into the window. On ASKAP-like images (beams of 5 or 6
-pixels), the worst error over many windows was about 8e-4 of the brightest
-source at a cut with 16 pixels, 3.5e-4 with 32 and 1e-4 with 64. In ``natural``
-mode it is mostly the input that sets each channel's common beam whose kernel
-rings, so the margin costs little. A kernel that does not ring agrees with the
-whole image to float32 round-off with its reach alone.
+tails carry the cut into the window. The window is therefore faded to nothing
+over the part of its margin beyond the kernel's reach of the region kept (see
+``read_convolved``), so that it ends smoothly. On ASKAP-like images (beams of 5
+or 6 pixels), the worst error over many windows was about 4e-6 of the brightest
+source with 64 pixels, 9e-6 with 32 and 3e-5 with 16; cut sharply, it was 1e-4,
+3.5e-4 and 8e-4. In ``natural`` mode it is mostly the input that sets each
+channel's common beam whose kernel rings, so the margin costs little. A kernel
+that does not ring agrees with the whole image to float32 round-off with its
+reach alone.
 """
 
 
@@ -916,8 +919,21 @@ class InputConvolution(NamedTuple):
     """The beam of each channel of each image, or ``NO_BEAM`` where the channel is left blank"""
     margins: tuple[int, ...]
     """The pixels read around a window for each channel, 0 where no image changes"""
+    reaches: tuple[int, ...] = ()
+    """The longest reach of a kernel of each channel, 0 where no image changes, within which of the region kept a window is not faded. Empty is 0 for every channel"""
     backend: ConvolveBackend = "scipy"
     """Convolve with scipy, or with convolve-rs"""
+
+
+class ImageConvolution(NamedTuple):
+    """How each channel of an image is convolved on the fly, as ``image_convolution`` plans it"""
+
+    old_beams: tuple[BeamShape, ...]
+    """The beam of each channel, or ``NO_BEAM`` where it is left blank"""
+    margins: tuple[int, ...]
+    """The pixels read around a window for each channel, 0 where it does not change"""
+    reaches: tuple[int, ...]
+    """The reach of the kernel of each channel, 0 where it does not change"""
 
 
 def image_convolution(
@@ -925,7 +941,7 @@ def image_convolution(
     targets: tuple[BeamShape, ...],
     cutoff_arcsec: float | None = None,
     channels: slice | None = None,
-) -> tuple[tuple[BeamShape, ...], tuple[int, ...]]:
+) -> ImageConvolution:
     """How each channel of an image is convolved on the fly: from its beam, or left blank (``NO_BEAM``), and the margin read around a window for it.
 
     The channels are left blank as ``convolve_cube`` leaves them, and the kernel
@@ -942,7 +958,7 @@ def image_convolution(
         ValueError: Raised if a target does not enclose the beam of its channel
 
     Returns:
-        tuple[tuple[BeamShape, ...], tuple[int, ...]]: The beam of each channel, or ``NO_BEAM`` where it is left blank, and the margin of each channel, 0 where it does not change
+        ImageConvolution: The beam, margin and kernel reach of each channel
     """
     convolved = convolved_channel_beams(
         info.channel_beams, targets, cutoff_arcsec, channels
@@ -950,12 +966,14 @@ def image_convolution(
     kernels: dict[tuple[BeamShape, BeamShape], ConvolutionKernel | None] = {}
     old_beams: list[BeamShape] = []
     margins: list[int] = []
+    reaches: list[int] = []
     for channel, (old, new) in enumerate(
         zip(info.channel_beams, convolved, strict=True)
     ):
         if old is None or not new.is_usable():
             old_beams.append(NO_BEAM)
             margins.append(0)
+            reaches.append(0)
             continue
         if (old, new) not in kernels:
             try:
@@ -967,18 +985,19 @@ def image_convolution(
                 raise ValueError(msg) from error
         kernel = kernels[old, new]
         old_beams.append(old)
+        reaches.append(0 if kernel is None else kernel.reach)
         if kernel is None:
             margins.append(0)
         elif kernel.rings:
             margins.append(max(kernel.reach, CONVOLUTION_MARGIN))
         else:
             margins.append(kernel.reach)
-    return tuple(old_beams), tuple(margins)
+    return ImageConvolution(tuple(old_beams), tuple(margins), tuple(reaches))
 
 
 def input_convolution(
     info: ImageInfo,
-    planned: dict[Path, tuple[tuple[BeamShape, ...], tuple[int, ...]]],
+    planned: dict[Path, ImageConvolution],
     targets: tuple[BeamShape, ...],
     backend: ConvolveBackend = "scipy",
 ) -> InputConvolution | None:
@@ -986,7 +1005,7 @@ def input_convolution(
 
     Args:
         info (ImageInfo): The first image of the input, whose grid its images share
-        planned (dict[Path, tuple[tuple[BeamShape, ...], tuple[int, ...]]]): ``image_convolution`` of each image of the input, by its path
+        planned (dict[Path, ImageConvolution]): ``image_convolution`` of each image of the input, by its path
         targets (tuple[BeamShape, ...]): The beam each channel is convolved to
         backend (ConvolveBackend, optional): Convolve with scipy or with convolve-rs (rust). Defaults to "scipy".
 
@@ -995,17 +1014,24 @@ def input_convolution(
     """
     margins = tuple(
         max(channel)
-        for channel in zip(*(margins for _, margins in planned.values()), strict=True)
+        for channel in zip(*(image.margins for image in planned.values()), strict=True)
     )
-    blank = any(not beam.is_usable() for beams, _ in planned.values() for beam in beams)
+    reaches = tuple(
+        max(channel)
+        for channel in zip(*(image.reaches for image in planned.values()), strict=True)
+    )
+    blank = any(
+        not beam.is_usable() for image in planned.values() for beam in image.old_beams
+    )
     if not any(margins) and not blank:
         return None
     return InputConvolution(
         shape=info.shape,
         pixel_scale_matrix=info.wcs.pixel_scale_matrix,
         targets=targets,
-        old_beams={path: beams for path, (beams, _) in planned.items()},
+        old_beams={path: image.old_beams for path, image in planned.items()},
         margins=margins,
+        reaches=reaches,
         backend=backend,
     )
 
@@ -1023,6 +1049,11 @@ def read_convolved(
     image goes, and each channel is convolved and cut back to the region. The
     region is then far enough from every side of what is read, but the image's
     own edges, that the kernel does not reach beyond it.
+
+    Those sides cut through the sky, and a kernel that rings carries a sharp
+    cut far into the region. So beyond the kernel's reach of the region, what
+    is read is faded smoothly to nothing at those sides, and has little left at
+    the highest frequencies for the kernel's tails to carry.
 
     Args:
         path (str | Path): The image, one of those ``convolution`` describes
@@ -1065,11 +1096,28 @@ def read_convolved(
             dtype=np.float32,
         ),
     )
+    # The sides of what is read that are not the image's own edges
+    cut = (
+        grown[0].start > 0,
+        grown[0].stop < ny,
+        grown[1].start > 0,
+        grown[1].stop < nx,
+    )
+    fades: dict[int, NDArray[np.float32]] = {}
     for index, channel in enumerate(channel_range):
         old = old_beams[channel]
         if not old.is_usable():
             out[index] = np.nan
             continue
+        reach = convolution.reaches[channel] if convolution.reaches else 0
+        width = margin - reach
+        if width > 0 and any(cut):
+            if width not in fades:
+                fades[width] = np.outer(
+                    _fade(block.shape[1], width, cut[0], cut[1]),
+                    _fade(block.shape[2], width, cut[2], cut[3]),
+                )
+            block[index] *= fades[width]
         out[index] = convolve_to_beam(
             block[index],
             old,
@@ -1079,6 +1127,19 @@ def read_convolved(
             keep=keep,
         )
     return out
+
+
+def _fade(length: int, width: int, start: bool, stop: bool) -> NDArray[np.float32]:
+    """Weights along one axis of a window: 1, but falling smoothly towards 0 over ``width`` pixels at each end that cuts through the sky."""
+    weights = np.ones(length, dtype=np.float32)
+    ramp = (0.5 - 0.5 * np.cos(np.pi * (np.arange(width) + 0.5) / width)).astype(
+        np.float32
+    )
+    if start:
+        weights[:width] *= ramp
+    if stop:
+        weights[length - width :] *= ramp[::-1]
+    return weights
 
 
 def get_parser(parser: ArgumentParser | None = None) -> ArgumentParser:
