@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -58,9 +59,14 @@ def image_header(
     return header
 
 
+needs_convolve_rs = pytest.mark.skipif(
+    importlib.util.find_spec("convolve_rs") is None, reason="needs convolve-rs"
+)
+
+
 @pytest.fixture(autouse=True)
 def rayon_threads(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unset ``RAYON_NUM_THREADS``, which a convolution with convolve-rs sets for the process, and put it back after each test."""
+    """Run each test with ``RAYON_NUM_THREADS`` unset, restoring it after."""
     monkeypatch.setenv("RAYON_NUM_THREADS", "1")
     monkeypatch.delenv("RAYON_NUM_THREADS")
 

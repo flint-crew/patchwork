@@ -37,7 +37,6 @@ from typing import TYPE_CHECKING, Any, Literal
 from capn_crunch import add_options_to_parser, create_options_from_parser
 
 from patchwork.convolve import (
-    ConvolveBackend,
     channel_target_beams,
     check_backend,
     convolve_cube,
@@ -46,6 +45,7 @@ from patchwork.convolve import (
 from patchwork.io import BeamShape, ImageInfo, check_output_fits, read_image_info
 from patchwork.logging import logger, setup_logging
 from patchwork.options import (
+    ConvolveBackend,
     ConvolveOptions,
     MosaicOptions,
     PrimaryBeamOptions,
@@ -68,7 +68,7 @@ from patchwork.plan import (
 )
 from patchwork.polarisation import STOKES_CODES
 from patchwork.primary_beam import beam_model
-from patchwork.resample import _worker_threads, available_cpus, tile_threads
+from patchwork.resample import available_cpus, tile_threads, worker_threads
 from patchwork.tile import PlaneWeight
 from patchwork.weights import measure_weights
 from patchwork.write import (
@@ -220,7 +220,7 @@ def mosaic(
         msg = "processes makes patchwork's own pool of processes, so cannot be given with an executor"
         raise ValueError(msg)
     if run_options.convolve != "none":
-        # Before any file is read, so that a missing convolve-rs is found first
+        # Fail on a missing convolve-rs before reading any file
         check_backend(convolve_options.convolve_backend)
     if executor is None:
         if options.resample.tile_threads == 0:
@@ -456,8 +456,8 @@ def _convolve_cube(
 ) -> Path:
     """Convolve a cube in the threads a tile would be made with, resolved where it runs, as ``_measure_weights`` does."""
     threads = tile_threads(threads)
-    # The tasks a dask worker runs at once share the convolve-rs threads of its process
-    check_backend(backend, threads * _worker_threads())
+    # A dask worker's concurrent tasks share one convolve-rs pool
+    check_backend(backend, threads * worker_threads())
     return convolve_cube(
         path,
         beams,

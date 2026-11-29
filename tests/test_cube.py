@@ -42,14 +42,14 @@ from patchwork.primary_beam import direction_cosines, gaussian_beam
 from patchwork.tile import PlaneWeight
 from patchwork.weights import measure_channel_weights, measure_weights
 
-from .conftest import image_header, strided_weights
+from .conftest import image_header, needs_convolve_rs, strided_weights
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from numpy.typing import NDArray
 
-    from patchwork.convolve import ConvolveBackend
+    from patchwork.options import ConvolveBackend
 
 FREQUENCIES = 9.0e8 + 2e7 * np.arange(5)
 IN_BEAM_FRAME = PolarisationOptions(input_frame="crval")
@@ -418,11 +418,6 @@ def test_names() -> None:
         "base.q.noise.fits",
     ]
     assert output_names("base", (0,)).weights[0].name == "base.weight.fits"
-
-
-needs_convolve_rs = pytest.mark.skipif(
-    importlib.util.find_spec("convolve_rs") is None, reason="needs convolve-rs"
-)
 
 
 @pytest.mark.parametrize(

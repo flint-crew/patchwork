@@ -34,40 +34,27 @@ The new beam must enclose the old one. A new beam that is smaller than the old
 one by no more than rounding error, as a common beam can be, is accepted; a
 larger shortfall is an error.
 
-The sky beyond the image's edges, and under its NaN or infinite pixels, is
-missing, and both are treated the same way:
+The sky beyond the image and its NaN or infinite pixels are missing data:
 
-- The image is padded with zeros out to where the kernel holds under 1e-8 of its
-  weight (6.1 standard deviations), rounded up to a size the FFT handles
-  efficiently. So the convolution is linear: flux spread past one edge does not
-  wrap around onto the opposite edge.
-- A mask of the missing pixels, padding included, is convolved the same way,
-  giving the share of each pixel's kernel that fell on missing data. Each pixel
-  is divided by the share that fell on data, so a flat image stays flat up to
-  its edges and its NaNs. The share is found only near missing data, in small
-  tiles, unless the kernel is under about 1.5 pixels wide, so an image with no
-  NaNs costs little more than its own transforms.
-- A pixel with more than half of its kernel on missing data is blanked. This
-  includes the corners of every image, which have about three quarters of their
-  kernel beyond it.
-- The image's own NaN and infinite pixels stay blank, however little of their
-  kernel is missing.
+- The image is zero-padded to 6.1 standard deviations of the kernel, beyond
+  which it holds under 1e-8 of its weight, so flux does not wrap across edges.
+- Each pixel is divided by the share of its kernel on data, so a flat image
+  stays flat. The share comes from convolving a mask of the missing pixels, in
+  small tiles near them, or over the whole image for a kernel whose σ is under
+  about 1.5 pixels.
+- Pixels with more than half of their kernel missing are blanked, image corners
+  included. The image's own missing pixels stay blank.
 
-This is how convolve-rs 3 and racs-tools 5 convolve, except that they fill
-isolated missing pixels from their neighbours.
+convolve-rs 3 and racs-tools 5 do the same, but fill isolated missing pixels.
 
-With `--convolve-backend rust` (`ConvolveOptions.convolve_backend`), the
-convolution and the common beam are found with
-[convolve-rs](https://github.com/AlecThomson/convolve-rs) instead, which is
-several times faster on large images. It is installed with
-`pip install askap-patchwork[rust]`. The default is `scipy`. The two give the
-same images to within rounding, but the common beams they find can differ by a
-step of the rounding below.
+`--convolve-backend rust` finds the convolution and the common beam with
+[convolve-rs](https://github.com/AlecThomson/convolve-rs), several times faster
+on large images (`pip install askap-patchwork[rust]`). Images agree with scipy's
+to rounding; common beams can differ by one step of the rounding below.
 
-convolve-rs convolves each image with several threads, from one pool in each
-process. patchwork sizes that pool from `tile_threads`, times the tasks that run
-at once in the process (patchwork's own threads, or a dask worker's), when it
-first convolves there. Set `RAYON_NUM_THREADS` to size it yourself.
+convolve-rs uses one pool of threads per process, sized on first use to
+`tile_threads` times the tasks running there. Set `RAYON_NUM_THREADS` to
+override it.
 
 An image whose beam is larger than `beam_cutoff_arcsec` is blanked and given a
 zero beam, as racs-tools does.

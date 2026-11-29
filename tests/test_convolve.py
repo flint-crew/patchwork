@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import importlib.util
 import os
 import sys
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, get_args
 
 import numpy as np
 import pytest
@@ -14,8 +13,6 @@ from radio_beam.utils import BeamError
 from scipy.fft import next_fast_len
 
 from patchwork.convolve import (
-    _missing_shares,
-    _taper,
     beam_covariance,
     beam_from_covariance,
     check_backend,
@@ -27,28 +24,26 @@ from patchwork.convolve import (
     convolve_to_beam,
     convolved_name,
     get_parser,
+    kernel_transform,
+    missing_shares,
 )
 from patchwork.io import BeamShape, celestial_wcs
 from patchwork.mosaic import mosaic
-from patchwork.options import ConvolveOptions, RunOptions
+from patchwork.options import ConvolveBackend, ConvolveOptions, RunOptions
 
-from .conftest import image_header
+from .conftest import image_header, needs_convolve_rs
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from patchwork.convolve import ConvolveBackend
-
-BACKENDS: tuple[ConvolveBackend, ...] = ("scipy", "rust")
-RETRIED_BEAMS: list[BeamShape | None] = [BeamShape(12, 8, 30), BeamShape(10, 10, 0)]
-has_convolve_rs = importlib.util.find_spec("convolve_rs") is not None
-needs_convolve_rs = pytest.mark.skipif(not has_convolve_rs, reason="needs convolve-rs")
+TWO_BEAMS: list[BeamShape | None] = [BeamShape(12, 8, 30), BeamShape(10, 10, 0)]
 
 
 @pytest.fixture(params=["scipy", pytest.param("rust", marks=needs_convolve_rs)])
 def backend(request: pytest.FixtureRequest) -> ConvolveBackend:
     """Each convolution backend."""
-    return cast("ConvolveBackend", request.param)
+    backend: ConvolveBackend = request.param
+    return backend
 
 
 def sky_wcs(cdelt1_sign: int = -1, rotation_deg: float = 0.0) -> WCS:
@@ -94,7 +89,6 @@ def test_convolve_matches_drawn_beam(
         image, old, new, wcs.pixel_scale_matrix, backend=backend
     )
     assert convolved.dtype == np.float32
-    # Corners, with most of their kernel beyond the image, are blanked
     finite = np.isfinite(convolved)
     assert np.isnan(convolved[0, 0])
     assert np.all(finite[64:192, 64:192])
@@ -103,7 +97,7 @@ def test_convolve_matches_drawn_beam(
 
 
 def test_convolve_identity_and_cutoff() -> None:
-    """Both backends share these steps, which come before either convolves."""
+    """Both backends share these steps."""
     wcs = sky_wcs()
     beam = BeamShape(12, 8, 30)
     image = point_sources(wcs, (64, 64), beam)
@@ -126,7 +120,7 @@ def test_convolve_identity_and_cutoff() -> None:
 
 
 def test_convolve_keeps_missing_pixels_blank(backend: ConvolveBackend) -> None:
-    """An input's own NaN and infinite pixels stay blank, even where most of their kernel falls on data."""
+    """Non-finite input pixels stay blank."""
     wcs = sky_wcs()
     image = point_sources(wcs, (128, 128), BeamShape(12, 8, 30))
     image[64, 64] = np.nan
@@ -196,7 +190,7 @@ def test_common_beam_retries_with_a_finer_tolerance(
         return found(self, tolerance=tolerance, **kwargs)
 
     monkeypatch.setattr(Beams, "common_beam", first_fails)
-    assert common_beam(RETRIED_BEAMS, tolerance=1e-4).bmaj_arcsec >= 12
+    assert common_beam(TWO_BEAMS, tolerance=1e-4).bmaj_arcsec >= 12
     assert tolerances == pytest.approx([1e-4, 1e-5])
     assert "Retrying the common beam search" in caplog.text
 
@@ -217,7 +211,7 @@ def test_rust_common_beam_retries_with_a_finer_tolerance(
         return found(beams, tolerance, *args)
 
     monkeypatch.setattr(cr, "common_beam", first_fails)
-    beam = common_beam(RETRIED_BEAMS, tolerance=1e-4, backend="rust")
+    beam = common_beam(TWO_BEAMS, tolerance=1e-4, backend="rust")
     assert beam.bmaj_arcsec >= 12
     assert tolerances == pytest.approx([1e-4, 1e-5])
     assert "Retrying the common beam search" in caplog.text
@@ -226,7 +220,7 @@ def test_rust_common_beam_retries_with_a_finer_tolerance(
 def test_common_beam_search_that_fails_again_stops(
     monkeypatch: pytest.MonkeyPatch, backend: ConvolveBackend
 ) -> None:
-    """A search that fails twice raises BeamError on both backends, rather than a ValueError, which would leave its channel blank."""
+    """A search that fails twice raises BeamError on both backends."""
 
     def fails(*_: Any, **__: Any) -> Any:
         raise BeamError if backend == "scipy" else ValueError
@@ -236,7 +230,7 @@ def test_common_beam_search_that_fails_again_stops(
     else:
         monkeypatch.setattr(pytest.importorskip("convolve_rs"), "common_beam", fails)
     with pytest.raises(BeamError):
-        common_beam(RETRIED_BEAMS, backend=backend)
+        common_beam(TWO_BEAMS, backend=backend)
 
 
 def test_common_beam_says_what_it_left_out(caplog: pytest.LogCaptureFixture) -> None:
@@ -327,9 +321,7 @@ def test_flat_image_stays_flat(
     shape: tuple[int, int],
     backend: ConvolveBackend,
 ) -> None:
-    """Pixels near the edges and NaNs are divided by the share of their kernel on
-    data, so a flat image stays flat, even for a kernel under a pixel wide, and
-    where the share is found in tiles (the 20" beam on the larger image)."""
+    """A flat image stays flat near edges and NaNs, for sub-pixel kernels and in tiles."""
     pixel_scale = np.diag([-2 / 3600, 2 / 3600])
     old = BeamShape(10, 10, 0)
     image = np.ones(shape, dtype=np.float32)
@@ -371,9 +363,7 @@ def test_convolve_refuses_to_write_over_an_input(tmp_path: Path) -> None:
 def test_rust_matches_scipy(
     cdelt1_sign: int, rotation_deg: float, shape: tuple[int, int]
 ) -> None:
-    """The two backends give the same image and NaN mask, edges included, on
-    any grid and with or without tiles, and the same common beam to within its
-    rounding."""
+    """The backends agree on image, NaN mask and common beam, to its rounding."""
     wcs = sky_wcs(cdelt1_sign, rotation_deg)
     old, new = BeamShape(12, 8, 30), BeamShape(25, 15, -50)
     image = point_sources(wcs, shape, old).astype(np.float32)
@@ -382,7 +372,7 @@ def test_rust_matches_scipy(
     image[150, 180] = np.nan
     scipy, rust = (
         convolve_to_beam(image, old, new, wcs.pixel_scale_matrix, backend=b)
-        for b in BACKENDS
+        for b in get_args(ConvolveBackend)
     )
     assert np.array_equal(np.isnan(scipy), np.isnan(rust))
     finite = np.isfinite(scipy)
@@ -393,7 +383,9 @@ def test_rust_matches_scipy(
         BeamShape(10, 10, 0),
         BeamShape(15, 6, -60),
     ]
-    scipy_beam, rust_beam = (common_beam(beams, backend=b) for b in BACKENDS)
+    scipy_beam, rust_beam = (
+        common_beam(beams, backend=b) for b in get_args(ConvolveBackend)
+    )
     assert rust_beam.bmaj_arcsec == pytest.approx(scipy_beam.bmaj_arcsec, abs=0.11)
     assert rust_beam.bmin_arcsec == pytest.approx(scipy_beam.bmin_arcsec, abs=0.11)
     pa_difference = (rust_beam.bpa_deg - scipy_beam.bpa_deg + 90) % 180 - 90
@@ -402,15 +394,14 @@ def test_rust_matches_scipy(
 
 @needs_convolve_rs
 def test_rust_uses_the_clipped_kernel() -> None:
-    """A target a hair inside the old beam, as a rounded common beam can be,
-    is convolved with the same clipped kernel by both backends."""
+    """Both backends clip a target a hair inside the old beam the same way."""
     wcs = sky_wcs()
     old = BeamShape(12, 8, 30)
     new = BeamShape(12, 8 - 1e-4, 30)
     image = point_sources(wcs, (64, 64), old)
     scipy, rust = (
         convolve_to_beam(image, old, new, wcs.pixel_scale_matrix, backend=b)
-        for b in BACKENDS
+        for b in get_args(ConvolveBackend)
     )
     assert np.allclose(scipy, rust, atol=1e-6)
 
@@ -447,7 +438,7 @@ def test_rust_backend_says_how_to_install(
     with pytest.raises(ImportError, match="convolve-rs"):
         convolve_images([path], ConvolveOptions(convolve_backend="rust"))
     assert sorted(path.name for path in tmp_path.iterdir()) == ["a.fits"]
-    # Before the headers are read, so an image that is not there is not noticed
+    # Fails before the missing file is read
     with pytest.raises(ImportError, match="convolve-rs"):
         mosaic(
             [tmp_path / "missing.fits"],
@@ -468,12 +459,12 @@ def test_unknown_backend_is_refused() -> None:
             backend="Rust",  # type: ignore[arg-type]
         )
     with pytest.raises(ValueError, match="Unknown convolution backend"):
-        common_beam(RETRIED_BEAMS, backend="convolve-rs")  # type: ignore[arg-type]
+        common_beam(TWO_BEAMS, backend="convolve-rs")  # type: ignore[arg-type]
 
 
 @needs_convolve_rs
 def test_check_backend_sizes_the_rust_threads() -> None:
-    """The first size given is kept, as convolve-rs makes its threads once in a process."""
+    """The first thread count given is kept."""
     check_backend("scipy", 3)
     assert "RAYON_NUM_THREADS" not in os.environ
     check_backend("rust", 3)
@@ -484,13 +475,13 @@ def test_check_backend_sizes_the_rust_threads() -> None:
 
 @needs_convolve_rs
 def test_rust_takes_beams_with_their_axes_swapped() -> None:
-    """A beam whose minor axis is the larger, which convolve-rs refuses, is the same beam with its axes swapped and turned 90 degrees."""
+    """A beam with bmin > bmaj works with convolve-rs."""
     wcs = sky_wcs()
     old, new = BeamShape(8, 12, -60), BeamShape(25, 30, 40)
     image = point_sources(wcs, (128, 128), BeamShape(12, 8, 30)).astype(np.float32)
     scipy, rust = (
         convolve_to_beam(image, old, new, wcs.pixel_scale_matrix, backend=b)
-        for b in BACKENDS
+        for b in get_args(ConvolveBackend)
     )
     assert np.array_equal(np.isnan(scipy), np.isnan(rust))
     finite = np.isfinite(scipy)
@@ -501,12 +492,13 @@ def test_rust_takes_beams_with_their_axes_swapped() -> None:
 
 @needs_convolve_rs
 def test_rust_matches_scipy_for_a_kernel_under_a_pixel() -> None:
-    """A kernel under a pixel wide, with a cross term, reaches the Nyquist bins of the transforms, where both backends take the same cosh."""
+    """The backends agree for a sub-pixel kernel with a cross term."""
     pixel_scale = np.diag([-2 / 3600, 2 / 3600])
     old, new = BeamShape(10, 10, 0), BeamShape(10.8, 10.2, 45)
     image = np.random.default_rng(1).normal(size=(64, 64)).astype(np.float32)
     scipy, rust = (
-        convolve_to_beam(image, old, new, pixel_scale, backend=b) for b in BACKENDS
+        convolve_to_beam(image, old, new, pixel_scale, backend=b)
+        for b in get_args(ConvolveBackend)
     )
     finite = np.isfinite(scipy)
     assert np.array_equal(finite, np.isfinite(rust))
@@ -515,9 +507,9 @@ def test_rust_matches_scipy_for_a_kernel_under_a_pixel() -> None:
 
 @pytest.mark.parametrize("shape", [(64, 64), (64, 63), (63, 64)])
 def test_taper_takes_the_nyquist_cross_term_once(shape: tuple[int, int]) -> None:
-    """The Nyquist bins of even axes take the cosh of the cross term, and the corner bin of two takes it once."""
+    """Nyquist bins take the cosh of the cross term, the corner bin once."""
     difference = np.array([[0.30, 0.18], [0.18, 0.25]])
-    taper = _taper(difference, shape, np.float64)
+    taper = kernel_transform(difference, shape, np.float64)
     fy = np.fft.fftfreq(shape[0])[:, None]
     fx = np.fft.rfftfreq(shape[1])[None, :]
     cross = 4 * np.pi**2 * difference[0, 1] * fy * fx
@@ -533,7 +525,7 @@ def test_taper_takes_the_nyquist_cross_term_once(shape: tuple[int, int]) -> None
 
 
 def test_tiled_missing_shares_match_the_whole_image() -> None:
-    """The share of each kernel on missing data is the same found in tiles as over the whole image, and tiles that are all missing are blank."""
+    """Tiled shares match the whole image; all-missing tiles are blank."""
     difference = np.array([[6.0, 1.5], [1.5, 4.0]])
     reach = int(np.ceil(6.1 * np.sqrt(np.max(np.linalg.eigvalsh(difference))))) + 1
     finite = np.ones((700, 650), dtype=bool)
@@ -544,13 +536,13 @@ def test_tiled_missing_shares_match_the_whole_image() -> None:
         next_fast_len(700 + reach, real=True),
         next_fast_len(650 + reach, real=True),
     )
-    taper = _taper(difference, padded, np.float64)
+    taper = kernel_transform(difference, padded, np.float64)
     shares = []
     all_missing = 0
     for tiled in (False, True):
         share = np.zeros(finite.shape)
-        for block, values in _missing_shares(
-            finite, True, difference, reach, taper, padded, tiled=tiled
+        for block, values in missing_shares(
+            finite, True, difference, reach, taper, padded, 1e-8, tiled=tiled
         ):
             all_missing += values is None
             share[block] = 1.0 if values is None else values
