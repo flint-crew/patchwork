@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import multiprocessing
 import os
+from concurrent.futures import ProcessPoolExecutor
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -169,7 +171,7 @@ def test_cubes_match_the_convolved_files(
         RunOptions(convolve=mode),  # type: ignore[arg-type]
         ConvolveOptions(beam_cutoff_arcsec=60, convolve_backend=backend),
     )
-    assert_close(got, expected, 1e-3)
+    assert_close(got, expected, 1e-5)
 
 
 def test_some_channels(tmp_path: Path) -> None:
@@ -181,7 +183,7 @@ def test_some_channels(tmp_path: Path) -> None:
         RunOptions(convolve="natural", channels=(1, 3), channel_chunk=2),
         ConvolveOptions(beam_cutoff_arcsec=60),
     )
-    assert_close(got, expected, 1e-3)
+    assert_close(got, expected, 1e-5)
 
 
 @pytest.mark.parametrize(
@@ -206,7 +208,7 @@ def test_writers(
         ),
         ConvolveOptions(beam_cutoff_arcsec=60),
     )
-    assert_close(got, expected, 1e-3)
+    assert_close(got, expected, 1e-5)
     assert ("Each strip of" in caplog.text) == (fits_writer == "workers")
 
 
@@ -250,7 +252,7 @@ def test_leakage_is_removed_with_convolved_stokes_i(
         ConvolveOptions(),
         **kwargs,
     )
-    assert_close(got, expected, 1e-3)
+    assert_close(got, expected, 1e-5)
 
 
 def test_in_processes(noisy_images: list[Path], tmp_path: Path) -> None:
@@ -335,10 +337,45 @@ def test_errors_come_before_any_work(noisy_images: list[Path], tmp_path: Path) -
     assert not list(tmp_path.glob("bad*"))
 
 
+def _rayon_threads_at_first_convolution(images: list[Path], output: Path) -> str | None:
+    """``RAYON_NUM_THREADS`` when convolve-rs first convolves in a fresh process, which is when it builds its pool of threads from it, in an on-the-fly mosaic."""
+    from patchwork import convolve  # noqa: PLC0415
+
+    real = convolve.convolve_rs()
+    seen: list[str | None] = []
+
+    class Recording:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real, name)
+
+        def smooth(self, *args: Any, **kwargs: Any) -> Any:
+            if not seen:
+                seen.append(os.environ.get("RAYON_NUM_THREADS"))
+            return real.smooth(*args, **kwargs)
+
+    convolve.convolve_rs = Recording  # type: ignore[assignment]
+    mosaic(
+        images,
+        output,
+        MosaicOptions(
+            resample=ResampleOptions(backend="fused", tile_threads=4),
+            weight=WeightOptions(image_weight="none"),
+        ),
+        RunOptions(convolve="total", convolve_on_the_fly=True),
+        TARGET.model_copy(update={"convolve_backend": "rust"}),
+    )
+    return seen[0] if seen else None
+
+
 @needs_convolve_rs
 @needs_numba
 def test_rust_threads_are_the_readers(noisy_images: list[Path], tmp_path: Path) -> None:
-    """convolve-rs is given the threads that read the inputs, half of the fused backend's when it convolves."""
+    """convolve-rs is given the threads that read the inputs, half of the fused backend's when it convolves.
+
+    Its pool is built when it first convolves in a process, from
+    ``RAYON_NUM_THREADS``, so that is read in a fresh process, as it first
+    convolves there.
+    """
     got, expected = both_ways(
         noisy_images,
         tmp_path,
@@ -349,5 +386,11 @@ def test_rust_threads_are_the_readers(noisy_images: list[Path], tmp_path: Path) 
         RunOptions(convolve="total"),
         TARGET.model_copy(update={"convolve_backend": "rust"}),
     )
-    assert os.environ["RAYON_NUM_THREADS"] == "2"
     assert_same_mosaic(got, expected)
+    with ProcessPoolExecutor(
+        1, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        threads = pool.submit(
+            _rayon_threads_at_first_convolution, noisy_images, tmp_path / "fresh"
+        ).result()
+    assert threads == "2"
