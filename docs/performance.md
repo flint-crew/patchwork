@@ -258,10 +258,17 @@ Three things differ:
 - An input weighted by weight images is added as the `numba` backend adds it,
   because the kernels do not interpolate weights. Weights logs and measured
   weights go through the kernels.
-- numba's default threading layer stops the process if two Python threads start
-  parallel kernels at once, so Python threads that each make a tile
-  (`--max-workers`, or a dask worker with several threads) take turns at numba's
-  threads, and read and write while they wait.
+- Python threads that each make a tile at once (`--max-workers`, a dask worker
+  with several threads, or two mosaics in one worker) run their kernels at once
+  on numba's TBB or OpenMP threading layers. numba uses TBB where the `tbb`
+  package is installed, and otherwise OpenMP where the system has it, as most
+  Linux machines do. Its workqueue layer, the one it always has, stops the
+  process if two Python threads start parallel kernels at once, so with it the
+  threads take turns at the kernels, reading and writing while they wait, and
+  patchwork says so once in each process. `NUMBA_THREADING_LAYER=threadsafe`
+  makes numba refuse workqueue rather than fall back to it, and
+  `--kernel-threads 1` runs each tile's kernels in its own thread, with no turns
+  to take.
 - Each plain float32 FITS input has its header parsed once in each process, and
   is then read from a memory map without holding the GIL. Any other file is read
   as the other backends read it.

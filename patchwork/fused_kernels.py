@@ -18,6 +18,7 @@ They follow the numpy code, and give the same values to round-off.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import itertools
 import threading
@@ -30,6 +31,8 @@ from patchwork.logging import logger
 from patchwork.numba_kernels import _kernel, _taps
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from numpy.typing import NDArray
 
 WEIGHTED, AVERAGE, SUM = 0, 1, 2
@@ -44,9 +47,61 @@ STOKES_I, STOKES_V = 1, 4
 """FITS codes of Stokes parameters"""
 
 _PARALLEL = threading.Lock()
-"""Held while numba's threads run. Its default threading layer (workqueue)
-stops the process if two Python threads start parallel kernels at once, so
-Python threads that make tiles at the same time take turns at them."""
+"""Held while numba's threads run, unless its threading layer is one of
+``THREAD_SAFE_LAYERS``. Its workqueue layer stops the process if two Python
+threads start parallel kernels at once, so with it Python threads that make
+tiles at the same time take turns at them."""
+THREAD_SAFE_LAYERS = frozenset({"tbb", "omp"})
+"""numba's threading layers that any number of Python threads may start parallel kernels on at once, each with its own count of threads"""
+_warned_of_turns = False
+"""Whether this process has said that its tiles take turns at numba's threads"""
+
+
+def _threading_layer() -> str | None:
+    """numba's threading layer in this process, or None until a parallel kernel has run, which is when numba picks it."""
+    try:
+        return str(numba.threading_layer())  # type: ignore[attr-defined,unused-ignore]
+    except ValueError:
+        return None
+
+
+def _parallel() -> contextlib.AbstractContextManager[object]:
+    """What a parallel kernel runs under: nothing where numba's threading layer is thread-safe, and otherwise ``_PARALLEL``.
+
+    Until the first parallel kernel has run, which layer numba will pick is not
+    known, so the lock is held.
+    """
+    if _threading_layer() in THREAD_SAFE_LAYERS:
+        return contextlib.nullcontext()
+    return _taking_turns()
+
+
+@contextlib.contextmanager
+def _taking_turns() -> Iterator[None]:
+    """Hold ``_PARALLEL``, saying once in the process when a thread has to wait for it."""
+    if not _PARALLEL.acquire(blocking=False):
+        _warn_of_turns()
+        _PARALLEL.acquire()
+    try:
+        yield
+    finally:
+        _PARALLEL.release()
+
+
+def _warn_of_turns() -> None:
+    """Say, once in the process, that tiles made at once take turns at numba's threads, and how to stop them."""
+    global _warned_of_turns  # noqa: PLW0603
+    layer = _threading_layer()
+    if _warned_of_turns or layer is None or layer in THREAD_SAFE_LAYERS:
+        return
+    _warned_of_turns = True
+    logger.warning(
+        f"Tiles made at once in this process take turns at numba's threads, as its "
+        f"{layer} threading layer cannot run two parallel kernels at once. Installing tbb "
+        "(pip install tbb), or a numba with OpenMP, lets them run together, and "
+        "NUMBA_THREADING_LAYER=threadsafe makes numba refuse to fall back to workqueue. "
+        "kernel_threads of 1 runs each tile's kernels in its own thread instead"
+    )
 
 
 class Sums(NamedTuple):
@@ -663,14 +718,16 @@ def add_input(task: Task, sums: Sums, threads: int = 1) -> None:
     """Add an input to the sums of a tile, on ``threads`` threads.
 
     One thread runs in the calling thread, as any number of Python threads may
-    at once. More run on numba's threads, which one Python thread uses at a time.
+    at once. More run on numba's threads, which Python threads use at once where
+    numba's threading layer allows it, and otherwise one at a time
+    (``_parallel``).
     """
     n_rows, n_columns = task.x.shape
     if threads <= 1:
         add_block(0, n_rows, 0, n_columns, task, sums)
         return
     chunks = block_chunks(n_rows, n_columns, threads)
-    with _PARALLEL:
+    with _parallel():
         numba.set_num_threads(threads)
         add_chunks(chunks, task, sums)
     _log_threads(threads)
@@ -690,6 +747,6 @@ def finalise(
         finalise_rows(0, n_rows, sums, plane_group, combine, images, weights)
         return
     chunks = row_chunks(n_rows, threads)
-    with _PARALLEL:
+    with _parallel():
         numba.set_num_threads(threads)
         finalise_chunks(chunks, sums, plane_group, combine, images, weights)

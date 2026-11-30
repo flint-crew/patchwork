@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import shutil
+import threading
+import time
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -393,10 +396,59 @@ def test_split_threads(threads: int, requested: int, expected: tuple[int, int]) 
 def test_tiles_made_at_once_share_the_threads(
     beam_cubes: list[dict[str, Path]], tmp_path: Path
 ) -> None:
-    """Python threads that each make a tile take turns at numba's threads, and with 0 share the CPUs between them."""
+    """Python threads that each make a tile at once, taking turns at numba's threads only where its threading layer needs them to, and with 0 sharing the CPUs between them."""
     cubes = all_cubes(beam_cubes)
     options = cube_options_for_test(resample=ResampleOptions(tile_size=50))
     assert_fused_matches(cubes, tmp_path, options, threads=(1, 2, 0), max_workers=3)
+
+
+def test_parallel_kernels_take_turns_only_where_numba_needs_them_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lock is held for numba's workqueue layer, and until its layer is known, but not for TBB or OpenMP."""
+    from patchwork import fused_kernels  # noqa: PLC0415
+
+    for layer, takes_turns in (
+        ("tbb", False),
+        ("omp", False),
+        ("workqueue", True),
+        (None, True),
+    ):
+        monkeypatch.setattr(
+            fused_kernels, "_threading_layer", lambda layer=layer: layer
+        )
+        free = isinstance(fused_kernels._parallel(), contextlib.nullcontext)
+        assert free is not takes_turns, layer
+
+
+def test_waiting_for_a_turn_is_said_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A thread that has to wait for the lock on workqueue says so, once in the process."""
+    from patchwork import fused_kernels  # noqa: PLC0415
+
+    monkeypatch.setattr(fused_kernels, "_threading_layer", lambda: "workqueue")
+    monkeypatch.setattr(fused_kernels, "_warned_of_turns", False)
+    ran = threading.Event()
+
+    def kernel() -> None:
+        with fused_kernels._parallel():
+            ran.set()
+
+    with caplog.at_level("WARNING", logger="patchwork"):
+        for _ in range(2):
+            with fused_kernels._PARALLEL:
+                waiting = threading.Thread(target=kernel)
+                waiting.start()
+                deadline = time.monotonic() + 10
+                while "take turns" not in caplog.text and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert not ran.is_set()
+            waiting.join(10)
+            assert ran.is_set()
+            ran.clear()
+    assert caplog.text.count("take turns") == 1
+    assert "workqueue threading layer" in caplog.text
 
 
 def test_tile_threads(
