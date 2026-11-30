@@ -199,8 +199,8 @@ def test_convolved_noise_is_measured_on_windows(
 ) -> None:
     """The noise on the fly is that of the image as convolved, which only noise correlated like the beam has rise by the ratio of the beams' areas.
 
-    Windows of 1024 pixels tile an image of 2048, so they hold every pixel the
-    whole convolved image does.
+    Four windows of 512 pixels along each axis tile an image of 2048, so they
+    hold every pixel the whole convolved image does.
     """
     size = 2048
     header = image_header(150.0, -30.0, size=size, cdelt=2 / 3600)

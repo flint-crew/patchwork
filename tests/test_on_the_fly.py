@@ -337,6 +337,20 @@ def test_errors_come_before_any_work(noisy_images: list[Path], tmp_path: Path) -
     assert not list(tmp_path.glob("bad*"))
 
 
+def test_nothing_to_keep_without_convolving(
+    noisy_images: list[Path], tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """keep_convolved with convolve_on_the_fly is refused only where there is something convolved not to keep."""
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        mosaic(
+            noisy_images,
+            tmp_path / "plain",
+            MosaicOptions(weight=WeightOptions(image_weight="none")),
+            RunOptions(convolve="none", convolve_on_the_fly=True, keep_convolved=True),
+        )
+    assert "convolve_on_the_fly does nothing" in caplog.text
+
+
 def _rayon_threads_at_first_convolution(images: list[Path], output: Path) -> str | None:
     """``RAYON_NUM_THREADS`` when convolve-rs first convolves in a fresh process, which is when it builds its pool of threads from it, in an on-the-fly mosaic."""
     from patchwork import convolve  # noqa: PLC0415

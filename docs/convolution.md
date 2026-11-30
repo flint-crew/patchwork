@@ -148,12 +148,12 @@ patchwork mosaic beam*.fits --convolve natural --convolve-on-the-fly --output-ba
   blank (above `--beam-cutoff-arcsec`, with no beam, or outside `--channels`),
   and the pixels blanked near the edges and NaNs. A target that does not enclose
   an input's beam is refused before any work.
-- **The backend** is the one `--convolve-backend` chooses. Without NaNs nearby,
-  a window costs scipy one FFT each way: the share of missing data is found only
-  where it reaches the window. convolve-rs also corrects the window's own edges,
-  which are then thrown away. On one thread convolve-rs takes about twice as
-  long as scipy for a tile-sized window, and gains its speed from its own
-  threads, which are sized to the tile's reading threads (see
+- **The backend** is the one `--convolve-backend` chooses. Away from the image's
+  edges and NaNs, a window costs scipy one FFT each way: the share of missing
+  data is found only where it reaches the window. convolve-rs also corrects the
+  window's own edges, which are then thrown away. On one thread convolve-rs
+  takes about twice as long as scipy for a tile-sized window, and gains its
+  speed from its own threads, which are sized to the tile's reading threads (see
   [performance](performance.md)).
 - **The noise** of each input is measured on a grid of 4 by 4 windows of 512
   pixels square (`noise_grid`, `noise_window`), spread evenly over it and
@@ -186,5 +186,6 @@ patchwork mosaic beam*.fits --convolve natural --convolve-on-the-fly --output-ba
   given, as they are when the inputs are convolved into files.
 
 Convolving into files stays the default. It gives the convolved inputs to look
-at (`--keep-convolved`), and measures the noise of each whole convolved input,
-against which the windows can be checked.
+at (`--keep-convolved`), and measures the noise of each convolved input on every
+`weight_stride`th row of the whole of it, against which the windows can be
+checked.

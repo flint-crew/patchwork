@@ -15,6 +15,7 @@ from scipy.fft import next_fast_len
 
 from patchwork.convolve import (
     CONVOLUTION_MARGIN,
+    ImageConvolution,
     _missing_shares,
     _taper,
     area_ratio,
@@ -689,6 +690,16 @@ def test_read_convolved_blanks_and_copies(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match=r"a\.fits, channel 0: .*does not enclose"):
         image_convolution(info, (BeamShape(10, 8, 30),))
+
+
+def test_channels_not_mosaicked_do_not_make_an_input_convolve(tmp_path: Path) -> None:
+    """A channel outside those mosaicked is left blank but never read, so an input whose mosaicked channels need nothing is not convolved."""
+    path = write_beam_image(tmp_path / "a.fits", BeamShape(12, 8, 30))
+    info = read_image_info(path)
+    beam = BeamShape(12, 8, 30)
+    planned = {path: ImageConvolution((beam, NO_BEAM), (0, 0), (0, 0))}
+    assert input_convolution(info, planned, (beam, beam), channels=slice(0, 1)) is None
+    assert input_convolution(info, planned, (beam, beam)) is not None
 
 
 def test_read_convolved_copies_the_region_as_it_was_read(tmp_path: Path) -> None:

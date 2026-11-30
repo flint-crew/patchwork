@@ -1057,8 +1057,8 @@ class InputConvolution(NamedTuple):
     """The beam of each channel of each image, or ``NO_BEAM`` where the channel is left blank"""
     margins: tuple[int, ...]
     """The pixels read around a window for each channel, 0 where no image changes"""
-    reaches: tuple[int, ...] = ()
-    """The longest reach of a kernel of each channel, 0 where no image changes, within which of the region kept a window is not faded. Empty is 0 for every channel"""
+    reaches: tuple[int, ...]
+    """The longest reach of a kernel of each channel, 0 where no image changes, within which of the region kept a window is not faded"""
     backend: ConvolveBackend = "scipy"
     """Convolve with scipy, or with convolve-rs"""
 
@@ -1138,17 +1138,19 @@ def input_convolution(
     planned: dict[Path, ImageConvolution],
     targets: tuple[BeamShape, ...],
     backend: ConvolveBackend = "scipy",
+    channels: slice | None = None,
 ) -> InputConvolution | None:
-    """How the images of an input are convolved on the fly, or None where none of them changes.
+    """How the images of an input are convolved on the fly, or None where none of them changes or is left blank in ``channels``.
 
     Args:
         info (ImageInfo): The first image of the input, whose grid its images share
         planned (dict[Path, ImageConvolution]): ``image_convolution`` of each image of the input, by its path
         targets (tuple[BeamShape, ...]): The beam each channel is convolved to
         backend (ConvolveBackend, optional): Convolve with scipy or with convolve-rs (rust). Defaults to "scipy".
+        channels (slice | None, optional): The channels that are mosaicked, the others never being read. Defaults to None, every channel.
 
     Returns:
-        InputConvolution | None: How the images are convolved, or None if no channel of any of them changes
+        InputConvolution | None: How the images are convolved, or None if no channel of any of them changes or is left blank
     """
     margins = tuple(
         max(channel)
@@ -1158,8 +1160,11 @@ def input_convolution(
         max(channel)
         for channel in zip(*(image.reaches for image in planned.values()), strict=True)
     )
+    mosaicked = range(*(channels or slice(None)).indices(len(targets)))
     blank = any(
-        not beam.is_usable() for image in planned.values() for beam in image.old_beams
+        not image.old_beams[channel].is_usable()
+        for image in planned.values()
+        for channel in mosaicked
     )
     if not any(margins) and not blank:
         return None
@@ -1256,7 +1261,7 @@ def read_convolved(
         if not old.is_usable():
             out[index] = np.nan
             continue
-        reach = convolution.reaches[channel] if convolution.reaches else 0
+        reach = convolution.reaches[channel]
         # The outer half of the margin beyond the reach: a sharp edge of missing
         # data in the inner half is then carried in as the whole image carries it
         width = (margin - reach) // 2

@@ -229,7 +229,11 @@ def mosaic(
     if processes and executor is not None:
         msg = "processes makes patchwork's own pool of processes, so cannot be given with an executor"
         raise ValueError(msg)
-    if run_options.convolve_on_the_fly and run_options.keep_convolved:
+    if (
+        run_options.convolve != "none"
+        and run_options.convolve_on_the_fly
+        and run_options.keep_convolved
+    ):
         msg = "keep_convolved keeps the convolved copies of the inputs, which convolve_on_the_fly never writes"
         raise ValueError(msg)
     if run_options.convolve != "none":
@@ -426,6 +430,7 @@ def mosaic(
                 {info.path: planned[info.path]},
                 beams,
                 convolve_options.convolve_backend,
+                channels,
             )
             if planned and beams is not None
             else None
@@ -484,7 +489,7 @@ def mosaic(
     )
     if planned and beams is not None:
         plan = _convolve_on_the_fly(
-            plan, native, planned, beams, convolve_options, run_options
+            plan, native, planned, beams, convolve_options, run_options, channels
         )
     create_outputs(plan, run_options)
     run_tiles(
@@ -532,6 +537,7 @@ def _convolve_on_the_fly(
     beams: tuple[BeamShape, ...],
     options: ConvolveOptions,
     run_options: RunOptions,
+    channels: slice,
 ) -> MosaicPlan:
     """The plan with each input told how its images are convolved as its tiles read them."""
     inputs = []
@@ -544,13 +550,15 @@ def _convolve_on_the_fly(
             {path: planned[path] for path in paths},
             beams,
             options.convolve_backend,
+            channels,
         )
         inputs.append(item._replace(convolution=convolution))
     margin = max(
         (max(item.convolution.margins) for item in inputs if item.convolution),
         default=0,
     )
-    rows = min((tile[0].stop - tile[0].start for tile in plan.tiles), default=0)
+    # The strips are all one height but the last, which may be short
+    rows = max((tile[0].stop - tile[0].start for tile in plan.tiles), default=0)
     strips = (
         run_options.output_format == "fits" and run_options.fits_writer == "workers"
     )
