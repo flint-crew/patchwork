@@ -40,7 +40,9 @@ missing, and both are treated the same way:
 - The image is padded with zeros out to where the kernel holds under 1e-8 of its
   weight (6.1 standard deviations), rounded up to a size the FFT handles
   efficiently. So the convolution is linear: flux spread past one edge does not
-  wrap around onto the opposite edge.
+  wrap around onto the opposite edge. A kernel that rings (see convolving on the
+  fly, below) reaches further, so the image is first given a border of 64
+  missing pixels on every side, with either backend.
 - A mask of the missing pixels, padding included, is convolved the same way,
   giving the share of each pixel's kernel that fell on missing data. Each pixel
   is divided by the share that fell on data, so a flat image stays flat up to
@@ -114,11 +116,30 @@ patchwork mosaic beam*.fits --convolve natural --convolve-on-the-fly --output-ba
   slowly, as about one over the distance. `natural` gives such a kernel to the
   input whose beam sets a channel's common beam, which needs only a little more.
   The edges of a window cut through the sky, and those tails would carry a sharp
-  cut into the window. So beyond the kernel's reach of the pixels kept, the
-  window is faded smoothly to nothing at each edge that cuts through the sky,
-  which leaves the tails almost nothing to carry. On ASKAP-like images the worst
-  difference from the convolved file, over many windows, was about 4e-6 of the
-  brightest source with 64 pixels. Cut sharply, without the fade, it was 1e-4.
+  cut into the window. So over the outer half of the margin beyond the kernel's
+  reach of the pixels kept, the window is faded smoothly to nothing at each edge
+  that cuts through the sky, which leaves the tails almost nothing to carry. The
+  inner half is left as it is, so that a sharp edge of NaNs there reaches the
+  pixels kept as it does in the whole image.
+
+  The same tails carry the share of a pixel's kernel that falls on missing data
+  far from the image's edges and NaNs. So near them a window is set as the whole
+  image would have the kernel meet it: an axis it spans is padded as the whole
+  image is, and the fade counts as that much missing data, so that it divides
+  out where it reaches. Blanking then matches the convolved file. convolve-rs
+  takes every edge of what it is given as missing, so such a window is convolved
+  with scipy.
+
+  Such a kernel is still large at the highest frequency the pixels hold, so a
+  convolution with it depends a little on the size of its transform, and its
+  tails reach a little beyond any margin. On ASKAP-like images with 500 sources,
+  25 NaN patches and a blank edge, the worst difference from the convolved file
+  over windows covering the image was 8e-6 to 1.5e-4 of the brightest source,
+  depending on the kernel, with blanking the same, while the whole image itself
+  moved by 1e-6 to 8e-5 with a border 300 pixels wider. A margin of 128 pixels
+  brought the windows to 2e-6 to 9e-5. Cut sharply, without the fade, windows
+  were up to 25 times further off.
+
 - **Blanking** follows the same rules as the convolved files: the channels left
   blank (above `--beam-cutoff-arcsec`, with no beam, or outside `--channels`),
   and the pixels blanked near the edges and NaNs. A target that does not enclose

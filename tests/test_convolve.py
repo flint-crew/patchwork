@@ -776,3 +776,58 @@ def test_window_is_faded_where_it_cuts_through_a_source(tmp_path: Path) -> None:
     got = read_convolved(path, region, slice(0, 1), convolution)[0]
     whole = convolve_to_beam(image, old, new, info.wcs.pixel_scale_matrix)
     assert np.max(np.abs(got - whole[region])) < 2e-6
+
+
+def test_ringing_windows_blank_and_agree_with_the_whole_image_near_missing_data(
+    tmp_path: Path, backend: ConvolveBackend
+) -> None:
+    """A kernel that rings carries the share of its kernel on missing data far from the image's edges and NaNs. Windows there blank as the whole image does, and agree with it to within how far the whole image moves when it is padded further.
+
+    The kernel has no cross term, so that bound is small. With the cut sides of
+    a window taken as missing, the share was 1e-3 off near them.
+    """
+    old, new = BeamShape(15, 12, 0), BeamShape(15.2, 12.2, 0)
+    size = 400
+    header = image_header(150.0, -30.0, size=size, cdelt=2.5 / 3600)
+    old.to_header(header)
+    wcs = celestial_wcs(header)
+    kernel = convolution_kernel(old, new, wcs.pixel_scale_matrix)
+    assert kernel is not None
+    assert kernel.rings
+    rng = np.random.default_rng(5)
+    to_pixels = np.linalg.inv(wcs.pixel_scale_matrix)
+    inverse = np.linalg.inv(to_pixels @ beam_covariance(old) @ to_pixels.T)
+    y, x = np.mgrid[:size, :size]
+    image = rng.normal(0, 1e-3, (size, size))
+    for y0, x0 in rng.uniform(0, size, (80, 2)):
+        offset = np.stack([x - x0, y - y0])
+        image += rng.uniform(0.01, 1) * np.exp(
+            -0.5 * np.einsum("i...,ij,j...->...", offset, inverse, offset)
+        )
+    image = image.astype(np.float32)
+    # A patch inside, and a blank border along one edge, as a convolved image has
+    image[150:190, 220:260] = np.nan
+    image[:, 395:] = np.nan
+    path = tmp_path / "a.fits"
+    fits.writeto(path, image[None, None], header)
+    info = read_image_info(path)
+    convolution = input_convolution(
+        info, {path: image_convolution(info, (new,))}, (new,), backend
+    )
+    assert convolution is not None
+    whole = convolve_to_beam(image, old, new, wcs.pixel_scale_matrix, backend=backend)
+    peak = np.nanmax(np.abs(whole))
+    regions = [
+        (slice(0, 50), slice(170, 230)),  # on the top edge
+        (slice(5, 60), slice(330, 400)),  # by the blank border, near the corner
+        (slice(350, 400), slice(0, 50)),  # a corner
+        (slice(140, 200), slice(260, 320)),  # beside the patch
+        (slice(160, 230), slice(200, 280)),  # around the patch
+        (slice(120, 160), slice(60, 120)),  # inside
+    ]
+    for region in regions:
+        got = read_convolved(path, region, slice(0, 1), convolution)[0]
+        expected = whole[region]
+        assert np.array_equal(np.isnan(got), np.isnan(expected)), region
+        both = np.isfinite(got)
+        assert np.max(np.abs(got[both] - expected[both])) < 2e-5 * peak, region

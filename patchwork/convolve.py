@@ -39,7 +39,7 @@ from patchwork.logging import logger, setup_logging
 from patchwork.options import ConvolveOptions
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
     from types import ModuleType
 
     from numpy.typing import NDArray
@@ -316,6 +316,9 @@ def convolve_to_beam(
     cutoff_arcsec: float | None = None,
     backend: ConvolveBackend = "scipy",
     keep: Slices | None = None,
+    cut: tuple[bool, bool, bool, bool] | None = None,
+    image_shape: tuple[int, int] | None = None,
+    fade: NDArray[np.floating] | None = None,
 ) -> NDArray[np.floating]:
     """Convolve an image in Jy/beam from its restoring beam to a larger one.
 
@@ -330,6 +333,15 @@ def convolve_to_beam(
     the region, so a region with no missing data within the kernel's reach
     costs one transform each way.
 
+    A kernel that rings carries the share of missing data far beyond its
+    reach. So a whole image is given a border of missing data (``_border``),
+    and a window near the image's edges or NaNs, whose ``cut`` says which of
+    its sides cut through the sky and ``image_shape`` how large the image is,
+    is set as the whole image would have the kernel meet it
+    (``_window_layout``). Its ``fade`` then counts as that much missing data,
+    so that it divides out where it reaches. convolve-rs takes every side of
+    what it is given as missing, so such a window is convolved with scipy.
+
     Args:
         image (NDArray[np.floating]): The (y, x) image
         old_beam (BeamShape): The restoring beam of the image
@@ -338,6 +350,9 @@ def convolve_to_beam(
         cutoff_arcsec (float | None, optional): Blank the whole image if its beam major axis is larger than this. Defaults to None.
         backend (ConvolveBackend, optional): Convolve with scipy or with convolve-rs (rust). Defaults to "scipy".
         keep (Slices | None, optional): The (y, x) region of the result to return. Defaults to None, all of it.
+        cut (tuple[bool, bool, bool, bool] | None, optional): Whether each side of a window, (top, bottom, left, right), cuts through the sky rather than being an edge of the image. Defaults to None, every side an edge.
+        image_shape (tuple[int, int] | None, optional): The (ny, nx) shape of the whole image a window is cut from. Defaults to None, the shape of ``image``.
+        fade (NDArray[np.floating] | None, optional): What a window is multiplied by before it is convolved, falling to nothing at the sides that cut through the sky. Defaults to None, nothing.
 
     Raises:
         ValueError: Raised if the new beam does not enclose the old beam
@@ -360,10 +375,28 @@ def convolve_to_beam(
     real_dtype: type[np.floating] = (
         np.float32 if image.dtype.itemsize <= 4 else np.float64
     )
+    if fade is not None:
+        image = image * fade
+    # A whole image whose kernel rings is given a border of missing data, the
+    # same for either backend (``_border``)
+    border = _border(kernel) if keep is None else 0
+    if border:
+        image = np.pad(image, border, constant_values=np.nan)
+        region = (slice(border, -border), slice(border, -border))
     finite = np.isfinite(image)
     has_missing = not np.all(finite)
+    # A window near the image's edges or NaNs, with a kernel that rings, is set
+    # as the whole image would have the kernel meet it (``_window_layout``)
+    layout = (
+        _window_layout(image.shape, cut, image_shape or image.shape, kernel)
+        if keep is not None
+        and cut is not None
+        and kernel.rings
+        and (has_missing or not all(cut))
+        else None
+    )
 
-    if backend == "rust":
+    if backend == "rust" and layout is None:
         # The kernel clipped above is passed as the beam it gives the image
         target = (
             beam_from_covariance(
@@ -401,12 +434,37 @@ def convolve_to_beam(
         )
         # Images can be large, so each plane-sized array is made once and worked
         # on in place
-        taper = _taper(difference, padded, real_dtype)
-        convolved = _tapered(image, taper, padded, where=finite)
+        shares: Iterable[tuple[Slices, NDArray[np.floating] | None]]
+        if layout is not None:
+            taper = _taper(difference, layout.shape, real_dtype)
+            # Away from the image's edges a window's own edges are faded, and
+            # its data are convolved as any window's are
+            convolved = (
+                _tapered(
+                    image, _taper(difference, padded, real_dtype), padded, where=finite
+                )
+                if all(cut or ())
+                else _window_convolved(np.where(finite, image, 0), layout, taper)
+            )
+            # What is faded counts as that much missing, so that the fade, which
+            # dims the data, is divided out again where it reaches
+            present = finite if fade is None else finite * fade
+            shares = [
+                (
+                    (slice(None), slice(None)),
+                    _window_convolved(
+                        1 - present, layout, taper, beyond=layout.missing
+                    ),
+                )
+            ]
+        else:
+            taper = _taper(difference, padded, real_dtype)
+            convolved = _tapered(image, taper, padded, where=finite)
+            shares = _missing_shares(
+                finite, has_missing, difference, reach, taper, padded, keep=keep
+            )
         convolved *= kernel.area_ratio
-        for block, missing in _missing_shares(
-            finite, has_missing, difference, reach, taper, padded, keep=keep
-        ):
+        for block, missing in shares:
             part = convolved[block]
             if missing is None:
                 part[...] = np.nan
@@ -422,7 +480,7 @@ def convolve_to_beam(
         # A window of an image is one of many, so it is not logged
         if keep is None:
             logger.info(
-                f"Blanked {np.mean(np.isnan(convolved)):.1%} of the convolved image"
+                f"Blanked {np.mean(np.isnan(convolved[region])):.1%} of the convolved image"
             )
     return np.asarray(convolved[region], dtype=image.dtype)
 
@@ -554,6 +612,97 @@ def _missing_shares(
             ]
             if np.any(np.abs(share) > MISSING_ROUND_OFF):
                 yield block, share
+
+
+def _border(kernel: ConvolutionKernel) -> int:
+    """The border of missing data a whole image is given, beyond the kernel's reach of padding: none, or ``CONVOLUTION_MARGIN`` for a kernel that rings.
+
+    Such a kernel carries the share of missing data far beyond its reach, and
+    with only its reach of padding the image's far side, wrapped round by the
+    transform, would sit just beyond each edge. With the border, an image's
+    result near its edges moved by under 1e-5 of its peak with more padding,
+    against 1e-3 without, unless the kernel's tails also have a cross term,
+    when it moves by about 1e-4 whatever the padding. Both backends are given
+    the same border, so they pad alike.
+    """
+    return CONVOLUTION_MARGIN if kernel.rings else 0
+
+
+class _WindowLayout(NamedTuple):
+    """Where a window sits in the array it is transformed in, so that a kernel that rings meets around it what it would meet in the whole image"""
+
+    shape: tuple[int, int]
+    """The shape of the array"""
+    start: tuple[int, int]
+    """The (row, column) of the window's first pixel in it"""
+    missing: NDArray[np.bool_]
+    """Where the array beyond the window holds missing data"""
+
+
+def _window_layout(
+    shape: tuple[int, int],
+    cut: tuple[bool, bool, bool, bool],
+    image_shape: tuple[int, int],
+    kernel: ConvolutionKernel,
+) -> _WindowLayout:
+    """The array a window is transformed in, for a kernel that rings, and where it holds missing data: everything beyond the window.
+
+    Along an axis whose sides are both the image's edges (``cut``, as (top,
+    bottom, left, right), says which are not), the window spans the image, and
+    is laid out just as the whole image is (``_border``). Along any other, it
+    is set in a margin, ``CONVOLUTION_MARGIN`` or the kernel's reach wide, so
+    that nothing of the window wraps round near it. Beyond a side that cuts
+    through the sky the window has been faded to nothing, and the fade counts
+    as missing data in the share, so the two meet smoothly. Missing data are
+    zero and are counted as missing, so how far they go matters little, as it
+    matters little to the whole image.
+    """
+    extend = max(kernel.reach, CONVOLUTION_MARGIN)
+    border = _border(kernel)
+
+    def axis(
+        length: int, cut_before: bool, cut_after: bool, whole: int
+    ) -> tuple[int, int, NDArray[np.bool_]]:
+        if not cut_before and not cut_after:
+            padded = scipy.fft.next_fast_len(
+                whole + 2 * border + kernel.reach, real=True
+            )
+            first = border
+        else:
+            padded = scipy.fft.next_fast_len(length + 2 * extend, real=True)
+            first = (padded - length) // 2
+        coords = np.arange(padded) - first
+        return padded, first, (coords < 0) | (coords >= length)
+
+    rows, top, beyond_rows = axis(shape[0], cut[0], cut[1], image_shape[0])
+    cols, left, beyond_cols = axis(shape[1], cut[2], cut[3], image_shape[1])
+    return _WindowLayout(
+        (rows, cols), (top, left), beyond_rows[:, None] | beyond_cols[None, :]
+    )
+
+
+def _window_convolved(
+    plane: NDArray[np.generic],
+    layout: _WindowLayout,
+    taper: NDArray[np.floating],
+    beyond: NDArray[np.bool_] | None = None,
+) -> NDArray[np.floating]:
+    """A window ``plane`` convolved with a kernel's ``taper`` in the array ``layout`` sets it in, which holds zero beyond the window, or 1 where ``beyond`` is true."""
+    (top, left), (ny, nx) = layout.start, plane.shape
+    array = (
+        np.zeros(layout.shape, dtype=taper.dtype)
+        if beyond is None
+        else beyond.astype(taper.dtype)
+    )
+    array[top : top + ny, left : left + nx] = plane
+    spectrum = scipy.fft.rfft2(array, overwrite_x=True)
+    del array
+    spectrum *= taper
+    return np.asarray(
+        scipy.fft.irfft2(spectrum, s=layout.shape, overwrite_x=True)[
+            top : top + ny, left : left + nx
+        ]
+    )
 
 
 def convolved_name(path: str | Path, suffix: str = "conv") -> Path:
@@ -867,11 +1016,21 @@ CONVOLUTION_MARGIN = 64
 
 The window's own edges cut through the sky, and such a kernel's slowly falling
 tails carry the cut into the window. The window is therefore faded to nothing
-over the part of its margin beyond the kernel's reach of the region kept (see
-``read_convolved``), so that it ends smoothly. On ASKAP-like images (beams of 5
-or 6 pixels), the worst error over many windows was about 4e-6 of the brightest
-source with 64 pixels, 9e-6 with 32 and 3e-5 with 16; cut sharply, it was 1e-4,
-3.5e-4 and 8e-4. In ``natural`` mode it is mostly the input that sets each
+over the outer half of its margin beyond the kernel's reach of the region kept
+(see ``read_convolved``), so that it ends smoothly, and the share of the kernel
+on missing data is found as it falls in the whole image (``_window_layout``).
+The whole image is given the same margin of missing data beyond its edges
+(``_border``).
+
+Such a kernel's transform is still large at the highest frequencies the pixels
+hold, so a convolution with it depends a little on the size of the transform,
+and its tails reach a little beyond any margin. On ASKAP-like images (beams of 5
+or 6 pixels, 500 sources, 25 NaN patches and a blank edge), the worst
+difference from the whole image over windows covering it was 8e-6 to 1.5e-4 of
+the brightest source, depending on the kernel, with blanking the same, while
+the whole image itself moved by 1e-6 to 8e-5 with a border 300 pixels wider.
+With a margin of 128 pixels the windows were 2e-6 to 9e-5 off. Cut sharply,
+without the fade, windows were up to 25 times further off. In ``natural`` mode it is mostly the input that sets each
 channel's common beam whose kernel rings, so the margin costs little. A kernel
 that does not ring agrees with the whole image to float32 round-off with its
 reach alone.
@@ -1024,9 +1183,14 @@ def read_convolved(
     own edges, that the kernel does not reach beyond it.
 
     Those sides cut through the sky, and a kernel that rings carries a sharp
-    cut far into the region. So beyond the kernel's reach of the region, what
-    is read is faded smoothly to nothing at those sides, and has little left at
-    the highest frequencies for the kernel's tails to carry.
+    cut far into the region. So over the outer half of the margin beyond the
+    kernel's reach of the region, what is read is faded smoothly to nothing at
+    those sides, and has little left at the highest frequencies for the
+    kernel's tails to carry. The inner half is left as it is, so that a sharp
+    edge of missing data there reaches the region as it does in the whole
+    image. Near the image's edges and NaNs, the share of each pixel's kernel
+    that falls on missing data is found as in the whole image, with the fade
+    counted as missing data (``convolve_to_beam``).
 
     Args:
         path (str | Path): The image, one of those ``convolution`` describes
@@ -1086,14 +1250,14 @@ def read_convolved(
             out[index] = np.nan
             continue
         reach = convolution.reaches[channel] if convolution.reaches else 0
-        width = margin - reach
-        if width > 0 and any(cut):
-            if width not in fades:
-                fades[width] = np.outer(
-                    _fade(block.shape[1], width, cut[0], cut[1]),
-                    _fade(block.shape[2], width, cut[2], cut[3]),
-                )
-            block[index] *= fades[width]
+        # The outer half of the margin beyond the reach: a sharp edge of missing
+        # data in the inner half is then carried in as the whole image carries it
+        width = (margin - reach) // 2
+        if width > 0 and any(cut) and width not in fades:
+            fades[width] = np.outer(
+                _fade(block.shape[1], width, cut[0], cut[1]),
+                _fade(block.shape[2], width, cut[2], cut[3]),
+            )
         out[index] = convolve_to_beam(
             block[index],
             old,
@@ -1101,6 +1265,9 @@ def read_convolved(
             convolution.pixel_scale_matrix,
             backend=convolution.backend,
             keep=keep,
+            cut=cut,
+            image_shape=convolution.shape,
+            fade=fades.get(width) if width > 0 and any(cut) else None,
         )
     return out
 
