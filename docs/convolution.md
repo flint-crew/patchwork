@@ -130,16 +130,30 @@ patchwork mosaic beam*.fits --convolve natural --convolve-on-the-fly --output-ba
   long as scipy for a tile-sized window, and gains its speed from its own
   threads, which are sized to the tile's reading threads (see
   [performance](performance.md)).
-- **The noise** of each input is measured at its own resolution, and its weight
-  divided by the ratio of the beams' solid angles,
-  `(bmaj x bmin)_target / (bmaj x bmin)_input`. That ratio is how far
-  convolution raises the variance of noise that is correlated as the input's
-  beam is. Real noise is correlated by the dirty beam and the weighting of the
-  visibilities, so the ratio is approximate. It differs little between inputs
-  mosaicked to one beam, so mostly the absolute noise image is affected. Weights
-  from `--weights` logs or images are used as given, as they are when the inputs
-  are convolved into files.
+- **The noise** of each input is measured on four windows of 1024 pixels square,
+  a quarter and three quarters of the way along each axis, convolved as the
+  tiles convolve them (`patchwork.weights.measure_convolved_weights`). The
+  median absolute deviation of their pixels is the noise the convolved file
+  would have. Of an image of 7000² pixels, about a tenth is convolved twice.
+
+  The noise cannot be found from the beams alone. Noise that is white noise
+  convolved with an image's beam rises in variance by the ratio of the beams'
+  areas, `(bmaj x bmin)_target / (bmaj x bmin)_input`, when the image is
+  convolved. Interferometric noise is not made that way: it is correlated as the
+  Fourier transform of the squared weights of the visibilities, about as the
+  dirty beam is and often less far, with negative sidelobes, and not as the
+  restoring beam convolved with itself. Convolving an image to a common beam
+  afterwards makes its noise correlated like that beam only where the kernel is
+  wide. On ASKAP images already convolved to one common beam, the ratio of the
+  areas overstated the rise in variance by about a factor of two, by a different
+  amount for each beam, so it would have weighted the beams wrongly relative to
+  each other too.
+
+  The log gives, for each input, how far convolving raised the variance of its
+  noise, measured on the same pixels before and after, beside how far it raised
+  the area of the beam. Weights from `--weights` logs or images are used as
+  given, as they are when the inputs are convolved into files.
 
 Convolving into files stays the default. It gives the convolved inputs to look
-at (`--keep-convolved`). It also measures each input's noise after convolution,
-which tests the ratio above against real data.
+at (`--keep-convolved`), and measures the noise of each whole convolved input,
+against which the windows can be checked.

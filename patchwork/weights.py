@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import numpy as np
 from astropy.stats import mad_std
 
+from patchwork.convolve import read_convolved
 from patchwork.io import (
     read_block,
     read_image_info,
@@ -21,6 +22,9 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from numpy.typing import NDArray
+
+    from patchwork.convolve import InputConvolution
+    from patchwork.io import Slices
 
 
 def image_noise_weight(
@@ -173,6 +177,121 @@ def measure_channel_weights(
     return measure_weights(
         [path], mode=mode, stride=stride, channels=channels, threads=threads
     )[0]
+
+
+NOISE_WINDOW = 1024
+"""The side in pixels of each window of an image convolved on the fly to measure its noise"""
+
+
+def noise_windows(shape: tuple[int, int], size: int | None = None) -> list[Slices]:
+    """The (y, x) windows of an image convolved to measure its noise: four of ``size`` pixels square, centred a quarter and three quarters of the way along each axis.
+
+    Along an axis shorter than two windows there is one, centred, and along one
+    shorter than a window it spans the axis.
+
+    Args:
+        shape (tuple[int, int]): The (ny, nx) shape of the image
+        size (int | None, optional): The side of each window. Defaults to None, ``NOISE_WINDOW``.
+
+    Returns:
+        list[Slices]: The windows
+    """
+    size = size or NOISE_WINDOW
+
+    def spans(length: int) -> list[slice]:
+        width = min(size, length)
+        centres = (
+            [length // 4, 3 * length // 4] if length >= 2 * size else [length // 2]
+        )
+        starts = [
+            min(max(centre - width // 2, 0), length - width) for centre in centres
+        ]
+        return [slice(start, start + width) for start in starts]
+
+    return [(rows, cols) for rows in spans(shape[0]) for cols in spans(shape[1])]
+
+
+class ConvolvedNoise(NamedTuple):
+    """The weights of an image convolved on the fly, measured on convolved windows of it"""
+
+    weights: tuple[float, ...]
+    """The inverse variance weight of each channel as convolved, 0 where it is blank or not measured"""
+    rises: tuple[float, ...]
+    """The variance of each channel as convolved over its variance as it is, on the same pixels, NaN where either is not measured"""
+
+
+def measure_convolved_weights(
+    paths: Sequence[str | Path],
+    convolutions: Sequence[InputConvolution],
+    mode: Literal["mad", "std"] = "mad",
+    channels: slice | None = None,
+    threads: int = 1,
+    window: int | None = None,
+) -> list[ConvolvedNoise]:
+    """The inverse variance weight of each channel of images convolved on the fly, measured on convolved windows of them, as their tiles convolve them.
+
+    The noise of an image after it is convolved depends on how its noise is
+    correlated, which its beam does not describe: in an interferometric image
+    that is set by the weighting of the visibilities, and by whatever was done
+    to the image since. So it is measured, on the pixels of a few windows
+    (``noise_windows``) convolved by ``read_convolved``, as the file pass
+    measures it on the convolved image. The same pixels before they are
+    convolved give how far convolving raised the variance.
+
+    Args:
+        paths (Sequence[str | Path]): The images or cubes
+        convolutions (Sequence[InputConvolution]): How each is convolved
+        mode (Literal["mad", "std"], optional): How the noise is measured: the median absolute deviation, or the standard deviation. Defaults to "mad".
+        channels (slice | None, optional): The channels to measure, every other one given no weight. Defaults to None, every channel.
+        threads (int, optional): The channels measured at once. Defaults to 1.
+        window (int | None, optional): The side of each window. Defaults to None, ``NOISE_WINDOW``.
+
+    Returns:
+        list[ConvolvedNoise]: The weight of each channel of each image, and how far convolving raised its variance, in the order of ``paths``
+    """
+    counts = [len(convolution.targets) for convolution in convolutions]
+    planes = [
+        (index, channel)
+        for index, count in enumerate(counts)
+        for channel in range(*(channels or slice(None)).indices(count)[:2])
+    ]
+
+    def measure(plane: tuple[int, int]) -> tuple[float, float]:
+        index, channel = plane
+        convolution = convolutions[index]
+        after, before = [], []
+        for rows, cols in noise_windows(convolution.shape, window):
+            unconvolved = np.empty(
+                (1, rows.stop - rows.start, cols.stop - cols.start), dtype=np.float32
+            )
+            convolved = read_convolved(
+                paths[index],
+                (rows, cols),
+                slice(channel, channel + 1),
+                convolution,
+                unconvolved=unconvolved,
+            )
+            after.append(np.ravel(convolved))
+            before.append(np.ravel(unconvolved))
+        weight = image_noise_weight(np.concatenate(after), mode=mode, stride=1)
+        native = image_noise_weight(np.concatenate(before), mode=mode, stride=1)
+        rise = native / weight if weight > 0 and native > 0 else np.nan
+        return weight, rise
+
+    if threads > 1 and len(planes) > 1:
+        with ThreadPoolExecutor(min(threads, len(planes))) as pool:
+            measured = list(pool.map(measure, planes))
+    else:
+        measured = [measure(plane) for plane in planes]
+    weights = [[0.0] * count for count in counts]
+    rises = [[np.nan] * count for count in counts]
+    for (index, channel), (weight, rise) in zip(planes, measured, strict=True):
+        weights[index][channel] = weight
+        rises[index][channel] = rise
+    return [
+        ConvolvedNoise(tuple(values), tuple(rise))
+        for values, rise in zip(weights, rises, strict=True)
+    ]
 
 
 def read_weights_log(path: str | Path) -> tuple[float, ...]:

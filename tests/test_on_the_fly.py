@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +12,7 @@ import pytest
 
 from patchwork.convolve import area_ratio
 from patchwork.io import BeamShape
+from patchwork.logging import logger
 from patchwork.mosaic import mosaic
 from patchwork.options import (
     ConvolveOptions,
@@ -265,10 +267,19 @@ def test_in_processes(noisy_images: list[Path], tmp_path: Path) -> None:
     assert_same_mosaic(got, expected)
 
 
-def test_noise_is_measured_at_the_inputs_resolution(
-    noisy_images: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_noise_is_measured_as_the_convolved_files_measure_it(
+    noisy_images: list[Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    backend: ConvolveBackend,
 ) -> None:
-    """Each image's weight is its noise measured as it is, scaled by the ratio of the beams' solid angles."""
+    """Each image's weight on the fly is that of its noise as convolved, as the file pass measures it on the convolved file.
+
+    These images are small enough to be one window, and the files are measured
+    on every row, so both measure the same pixels. Their noise is white, so the
+    ratio of the beams' areas would be far off.
+    """
     given: list[list[tuple[float, ...]]] = []
 
     def recorded(infos: Any, weights: Any, *args: Any) -> Any:
@@ -276,17 +287,27 @@ def test_noise_is_measured_at_the_inputs_resolution(
         return group_inputs(infos, weights, *args)
 
     monkeypatch.setattr("patchwork.mosaic.group_inputs", recorded)
-    mosaic(
-        noisy_images,
-        tmp_path / "fly",
-        run_options=RunOptions(convolve="total", convolve_on_the_fly=True),
-        convolve_options=TARGET,
-    )
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        both_ways(
+            noisy_images,
+            tmp_path,
+            MosaicOptions(weight=WeightOptions(image_weight="mad", weight_stride=1)),
+            RunOptions(convolve="total"),
+            ConvolveOptions(target_beam=(90, 90, 0), convolve_backend=backend),
+        )
+    # Each mosaic first groups its images with placeholder weights, to check them
+    on_the_fly, from_files = given[1::2]
+    assert on_the_fly == [pytest.approx(values, rel=1e-4) for values in from_files]
     ratio = area_ratio(BeamShape(36, 36, 0), BeamShape(90, 90, 0))
-    native = measure_weights(noisy_images, mode="mad", stride=8)
-    assert given[-1] == [
-        pytest.approx(tuple(weight / ratio for weight in values)) for values in native
+    native = measure_weights(noisy_images, mode="mad", stride=1)
+    for scaled, measured in zip(native, from_files, strict=True):
+        assert abs(scaled[0] / ratio / measured[0] - 1) > 0.5
+    rises = [
+        record.message
+        for record in caplog.records
+        if "raised the variance of its noise" in record.message
     ]
+    assert len(rises) == len(noisy_images)
 
 
 def test_errors_come_before_any_work(noisy_images: list[Path], tmp_path: Path) -> None:

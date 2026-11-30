@@ -11,7 +11,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 from radio_beam import Beams
 from radio_beam.utils import BeamError
-from scipy.fft import irfft2, next_fast_len, rfft2
+from scipy.fft import next_fast_len
 
 from patchwork.convolve import (
     CONVOLUTION_MARGIN,
@@ -30,7 +30,6 @@ from patchwork.convolve import (
     convolve_to_beam,
     convolved_channel_beams,
     convolved_name,
-    convolved_weights,
     get_parser,
     image_convolution,
     input_convolution,
@@ -39,7 +38,6 @@ from patchwork.convolve import (
 from patchwork.io import NO_BEAM, BeamShape, celestial_wcs, read_image_info
 from patchwork.mosaic import mosaic
 from patchwork.options import ConvolveOptions, RunOptions
-from patchwork.weights import image_noise_weight
 
 from .conftest import image_header
 
@@ -578,8 +576,8 @@ def test_convolution_kernel() -> None:
         convolution_kernel(new, old, pixel_scale)
 
 
-def test_convolved_channel_beams_and_weights() -> None:
-    """Channels are left blank as convolve_cube leaves them, and the weights of the others divided by the ratio of the beams' solid angles."""
+def test_convolved_channel_beams() -> None:
+    """Channels are left blank as convolve_cube leaves them."""
     old = (
         BeamShape(10, 10, 0),
         None,
@@ -592,9 +590,6 @@ def test_convolved_channel_beams_and_weights() -> None:
         old, targets, cutoff_arcsec=60, channels=slice(0, 4)
     )
     assert [beam.is_usable() for beam in convolved] == [True, False, False, True, False]
-    assert convolved_weights((4.0,) * 5, old, convolved) == pytest.approx(
-        (1.0, 0.0, 0.0, 4 * 120 / 400, 0.0)
-    )
 
 
 @pytest.mark.parametrize(
@@ -696,25 +691,22 @@ def test_read_convolved_blanks_and_copies(tmp_path: Path) -> None:
         image_convolution(info, (BeamShape(10, 8, 30),))
 
 
-def test_noise_correlated_like_the_beam_rises_by_the_ratio_of_beam_areas() -> None:
-    """Why convolving on the fly divides weights by the ratio of the beams' solid
-    angles: noise that is white noise convolved with an image's beam has its
-    variance raised by that ratio when the image is convolved to a larger beam."""
-    pixel_scale = np.diag([-2 / 3600, 2 / 3600])
-    old, new = BeamShape(12, 10, 30), BeamShape(25, 20, -40)
-    to_pixels = np.linalg.inv(pixel_scale)
-    # Large enough that the noise of the convolved image, correlated over its
-    # wider beam, is measured to about 1%
-    shape = (2048, 2048)
-    white = np.random.default_rng(3).normal(size=shape)
-    taper = _taper(to_pixels @ beam_covariance(old) @ to_pixels.T, shape, np.float64)
-    noise = irfft2(rfft2(white) * taper, s=shape).astype(np.float32)
-    convolved = convolve_to_beam(noise, old, new, pixel_scale)
-    inner = (slice(200, -200), slice(200, -200))
-    ratio = image_noise_weight(noise[inner], stride=1) / image_noise_weight(
-        convolved[inner], stride=1
+def test_read_convolved_copies_the_region_as_it_was_read(tmp_path: Path) -> None:
+    """The region before it is convolved, which the noise is compared with."""
+    path = write_beam_image(tmp_path / "a.fits", BeamShape(12, 8, 30))
+    info = read_image_info(path)
+    targets = (BeamShape(25, 15, -50),)
+    convolution = input_convolution(
+        info, {path: image_convolution(info, targets)}, targets
     )
-    assert ratio == pytest.approx(area_ratio(old, new), rel=0.03)
+    assert convolution is not None
+    region = (slice(30, 70), slice(0, 50))
+    unconvolved = np.empty((1, 40, 50), dtype=np.float32)
+    convolved = read_convolved(
+        path, region, slice(0, 1), convolution, unconvolved=unconvolved
+    )
+    assert np.array_equal(unconvolved[0], fits.getdata(path)[0, 0][region])
+    assert not np.allclose(convolved, unconvolved)
 
 
 def test_margin_is_wider_for_a_kernel_that_rings(tmp_path: Path) -> None:

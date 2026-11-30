@@ -64,7 +64,7 @@ weight.
 
    With `--convolve-on-the-fly` no convolved cube is written. Each tile instead
    convolves the windows it reads, by the same rules, and each cube's noise is
-   measured at its own resolution and scaled to its target beams (see
+   measured on a few windows of each channel, convolved in the same way (see
    [convolution](convolution.md)).
 
 2. Weights are read, or measured from the noise of each channel.

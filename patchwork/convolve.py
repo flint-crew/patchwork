@@ -778,34 +778,6 @@ def convolved_channel_beams(
     )
 
 
-def convolved_weights(
-    weights: tuple[float, ...],
-    old_beams: tuple[BeamShape | None, ...],
-    convolved_beams: tuple[BeamShape | None, ...],
-) -> tuple[float, ...]:
-    """The weight of each channel of an image once it is convolved, from its weight measured at the image's own resolution.
-
-    Convolving an image in Jy/beam to a beam of ``area_ratio`` times the solid
-    angle of its own raises the variance of noise that is correlated as its
-    beam is by that ratio, so each weight is divided by it. A channel left
-    blank has no weight.
-
-    Args:
-        weights (tuple[float, ...]): The weight of each channel at the image's own resolution
-        old_beams (tuple[BeamShape | None, ...]): The beam of each channel of the image
-        convolved_beams (tuple[BeamShape | None, ...]): The beam of each channel once convolved, as ``convolved_channel_beams`` gives
-
-    Returns:
-        tuple[float, ...]: The weight of each channel once convolved
-    """
-    return tuple(
-        weight / area_ratio(old, new)
-        if old is not None and new is not None and new.is_usable()
-        else 0.0
-        for weight, old, new in zip(weights, old_beams, convolved_beams, strict=True)
-    )
-
-
 def convolve_cube(
     path: str | Path,
     beams: tuple[BeamShape, ...],
@@ -1042,6 +1014,7 @@ def read_convolved(
     channels: slice,
     convolution: InputConvolution,
     out: NDArray[np.floating] | None = None,
+    unconvolved: NDArray[np.floating] | None = None,
 ) -> NDArray[np.floating]:
     """Read a region of some channels of an image convolved to their target beams, as reading the cube ``convolve_cube`` writes would.
 
@@ -1061,6 +1034,7 @@ def read_convolved(
         channels (slice): The channels to read
         convolution (InputConvolution): How the images of the input are convolved
         out (NDArray[np.floating] | None, optional): The (channel, y, x) array the region is read into. Defaults to None, a new float32 one.
+        unconvolved (NDArray[np.floating] | None, optional): A (channel, y, x) array the region is also copied into as it was read, before it is convolved. Defaults to None, no copy.
 
     Returns:
         NDArray[np.floating]: ``out``, NaN in the channels left blank
@@ -1096,6 +1070,8 @@ def read_convolved(
             dtype=np.float32,
         ),
     )
+    if unconvolved is not None:
+        unconvolved[...] = block[:, keep[0], keep[1]]
     # The sides of what is read that are not the image's own edges
     cut = (
         grown[0].start > 0,

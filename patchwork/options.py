@@ -132,7 +132,7 @@ class RunOptions(BaseOptions):
     convolve: Literal["none", "natural", "total"] = "none"
     """Convolve the inputs to a common beam first: each channel to the smallest beam that encloses that channel of every input (``natural``), or every channel to one beam (``total``). For images, which have one channel, the two are the same. The inputs are convolved into files beside them, unless ``convolve_on_the_fly``"""
     convolve_on_the_fly: bool = False
-    """With ``convolve``, convolve each input as the tiles read it, a window at a time, instead of first writing a convolved copy of each input and reading that. Nothing is written beside the inputs. The noise of each input is measured at its own resolution and scaled to its target beam, by the ratio of the beams' solid angles, as for noise correlated like the beam"""
+    """With ``convolve``, convolve each input as the tiles read it, a window at a time, instead of first writing a convolved copy of each input and reading that. Nothing is written beside the inputs. The noise of each input is measured on a few windows of it, convolved as the tiles convolve them"""
     output_format: Literal["fits", "zarr"] = "fits"
     """Write the mosaic as FITS, or as zarr stores (one (channel, y, x) array per image, as rm-lite reads them)"""
     fits_writer: Literal["driver", "workers"] = "driver"

@@ -5,18 +5,29 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 import pytest
 from astropy.io import fits
+from scipy.fft import fftfreq, irfft2, rfft2, rfftfreq
 
 import patchwork.weights
-from patchwork.io import readable_location
+from patchwork.convolve import (
+    _taper,
+    area_ratio,
+    beam_covariance,
+    convolve_to_beam,
+    image_convolution,
+    input_convolution,
+)
+from patchwork.io import BeamShape, read_image_info, readable_location
 from patchwork.weights import (
     image_noise_weight,
+    measure_convolved_weights,
     measure_image_weight,
     measure_weights,
+    noise_windows,
     weight_from_map,
     weighting,
 )
 
-from .conftest import strided_weights
+from .conftest import image_header, strided_weights
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -122,3 +133,77 @@ def test_measure_weights_of_data_astropy_reads(
         fits.writeto(double, hdul[0].data.astype(np.float64), hdul[0].header)
     assert readable_location(double) is None
     assert measure_weights([double]) == measure_weights([path])
+
+
+def test_noise_windows() -> None:
+    """Four windows a quarter and three quarters of the way along each axis, or one, centred or spanning an axis too short for more."""
+    assert noise_windows((4000, 3000)) == [
+        (slice(488, 1512), slice(238, 1262)),
+        (slice(488, 1512), slice(1738, 2762)),
+        (slice(2488, 3512), slice(238, 1262)),
+        (slice(2488, 3512), slice(1738, 2762)),
+    ]
+    assert noise_windows((300, 1500)) == [(slice(0, 300), slice(238, 1262))]
+    assert len(noise_windows((300, 1500), size=100)) == 4
+
+
+def interferometric_noise(
+    shape: tuple[int, int], extent: tuple[float, float], seed: int
+) -> np.ndarray:
+    """Noise as an interferometer makes it: independent noise on uniformly weighted visibilities filling an elliptical disk of the uv plane, of ``extent`` (x, y) cycles per pixel, made into an image.
+
+    It is correlated as the Fourier transform of the squared weights, here the
+    dirty beam of the disk, and not as a Gaussian beam convolved with itself.
+    """
+    fy = fftfreq(shape[0])[:, None]
+    fx = rfftfreq(shape[1])[None, :]
+    inside = (fx / extent[0]) ** 2 + (fy / extent[1]) ** 2 <= 1
+    rng = np.random.default_rng(seed)
+    spectrum = rng.normal(size=inside.shape) + 1j * rng.normal(size=inside.shape)
+    return np.asarray(irfft2(spectrum * inside, s=shape))
+
+
+@pytest.mark.parametrize("correlated", ["like the beam", "like an interferometer"])
+def test_convolved_noise_is_measured_on_windows(
+    tmp_path: Path, correlated: str
+) -> None:
+    """The noise on the fly is that of the image as convolved, which only noise correlated like the beam has rise by the ratio of the beams' areas.
+
+    Windows of 1024 pixels tile an image of 2048, so they hold every pixel the
+    whole convolved image does.
+    """
+    size = 2048
+    header = image_header(150.0, -30.0, size=size, cdelt=2 / 3600)
+    # About the main lobe of the dirty beam of the disk below
+    old, new = BeamShape(14.7, 10.3, 0), BeamShape(30, 30, 0)
+    old.to_header(header)
+    if correlated == "like the beam":
+        to_pixels = np.linalg.inv(np.diag([-2 / 3600, 2 / 3600]))
+        taper = _taper(
+            to_pixels @ beam_covariance(old) @ to_pixels.T, (size, size), np.float64
+        )
+        white = np.random.default_rng(3).normal(size=(size, size))
+        noise = irfft2(rfft2(white) * taper, s=(size, size))
+    else:
+        noise = interferometric_noise((size, size), (0.1, 0.07), seed=3)
+    noise = (noise / np.std(noise)).astype(np.float32)
+    path = tmp_path / "a.fits"
+    fits.writeto(path, noise[None, None], header)
+    info = read_image_info(path)
+    convolution = input_convolution(
+        info, {path: image_convolution(info, (new,))}, (new,)
+    )
+    assert convolution is not None
+
+    [measured] = measure_convolved_weights([path], [convolution])
+    whole = convolve_to_beam(noise, old, new, info.wcs.pixel_scale_matrix)
+    assert measured.weights[0] == pytest.approx(
+        image_noise_weight(whole, stride=1), rel=1e-4
+    )
+    assert measured.rises[0] == pytest.approx(
+        image_noise_weight(noise, stride=1) / measured.weights[0], rel=1e-6
+    )
+    if correlated == "like the beam":
+        assert measured.rises[0] == pytest.approx(area_ratio(old, new), rel=0.03)
+    else:
+        assert measured.rises[0] < 0.8 * area_ratio(old, new)

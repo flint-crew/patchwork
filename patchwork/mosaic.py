@@ -34,17 +34,19 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+import numpy as np
 from capn_crunch import add_options_to_parser, create_options_from_parser
 
 from patchwork.convolve import (
     ConvolveBackend,
     ImageConvolution,
+    InputConvolution,
+    area_ratio,
     channel_target_beams,
     check_backend,
     convolve_cube,
     convolved_channel_beams,
     convolved_name,
-    convolved_weights,
     image_convolution,
     input_convolution,
 )
@@ -75,7 +77,7 @@ from patchwork.polarisation import STOKES_CODES
 from patchwork.primary_beam import beam_model
 from patchwork.resample import _worker_threads, available_cpus, tile_threads
 from patchwork.tile import PlaneWeight, convolving_threads
-from patchwork.weights import measure_weights
+from patchwork.weights import measure_convolved_weights, measure_weights
 from patchwork.write import (
     _duration,
     bounded_results,
@@ -415,6 +417,19 @@ def mosaic(
     if plane_weights is None and not needs_image_weight(options.weight, None):
         plane_weights = [PlaneWeight(values=(1.0,) * info.n_channels) for info in infos]
     if plane_weights is None:
+        # On the fly, the noise of an image is measured on windows of it convolved
+        # as its tiles convolve them, as its convolved copy would be measured
+        convolutions = [
+            input_convolution(
+                native[info.path],
+                {info.path: planned[info.path]},
+                beams,
+                convolve_options.convolve_backend,
+            )
+            if planned and beams is not None
+            else None
+            for info in infos
+        ]
         # A pool of fixed size runs max_workers tasks at once, so the images are
         # shared between that many, each measuring its images in the threads a
         # tile would be made with. Where the capacity follows a cluster as it
@@ -423,52 +438,35 @@ def mosaic(
             len(infos) if capacity is not None else max(1, min(len(infos), max_workers))
         )
         bounds = [len(infos) * task // n_tasks for task in range(n_tasks + 1)]
-        groups = [
-            [info.path for info in infos[first:last]]
-            for first, last in itertools.pairwise(bounds)
-        ]
         logger.info(
             f"Measuring the noise of {len(infos)} images"
-            + (f" in {len(groups)} tasks" if len(groups) > 1 else "")
+            + (" on convolved windows of them" if planned else "")
+            + (f" in {n_tasks} tasks" if n_tasks > 1 else "")
         )
-        plane_weights = [
-            PlaneWeight(values=values)
-            for measured in _results_in_order(
+        measured = [
+            noise
+            for group in _results_in_order(
                 executor.submit(
                     _measure_weights,
-                    group,
+                    [info.path for info in infos[first:last]],
                     mode=options.weight.image_weight,
                     stride=options.weight.weight_stride,
                     channels=channels,
                     threads=options.resample.tile_threads,
+                    convolutions=convolutions[first:last],
+                    options=options,
                 )
-                for group in groups
+                for first, last in itertools.pairwise(bounds)
             )
-            for values in measured
+            for noise in group
         ]
-
-        if native:
-            # Measured at each image's own resolution, and scaled to the beams it
-            # is convolved to
-            plane_weights = [
-                PlaneWeight(
-                    values=convolved_weights(
-                        weight.values,
-                        native[info.path].channel_beams,
-                        info.channel_beams,
-                    )
-                )
-                for weight, info in zip(plane_weights, infos, strict=True)
-            ]
+        plane_weights = [PlaneWeight(values=values) for values, _ in measured]
+        if planned and beams is not None:
+            _log_noise_rises(infos, [rises for _, rises in measured], planned, beams)
 
         stages.append(("measuring noise", time.monotonic() - stage_started))
         logger.info(
             f"Measured the noise of {len(infos)} images in {_duration(stages[-1][1])}"
-            + (
-                ", at their own resolution, scaled to their target beams"
-                if native
-                else ""
-            )
         )
         stage_started = time.monotonic()
 
@@ -629,19 +627,86 @@ def _measure_weights(
     stride: int,
     channels: slice | None,
     threads: int,
-) -> list[tuple[float, ...]]:
+    convolutions: list[InputConvolution | None] | None = None,
+    options: MosaicOptions | None = None,
+) -> list[tuple[tuple[float, ...], tuple[float, ...] | None]]:
     """Measure the weights of the channels of some images or cubes in the threads a tile would be made with, with whichever backend.
 
-    Runs where the tiles are made, so ``threads`` of 0 is resolved there: on a
-    dask worker, to its CPUs over its threads.
+    An image with a convolution is measured on convolved windows of it
+    (``measure_convolved_weights``), and given how far convolving raised the
+    variance of each channel; any other on every ``stride``'th row, and given
+    None. Runs where the tiles are made, so ``threads`` of 0 is resolved there:
+    on a dask worker, to its CPUs over its threads.
     """
-    return measure_weights(
-        paths,
+    threads = tile_threads(threads)
+    convolutions = convolutions or [None] * len(paths)
+    convolving = [
+        index
+        for index, convolution in enumerate(convolutions)
+        if convolution is not None and mode != "none"
+    ]
+    plain = [index for index in range(len(paths)) if index not in convolving]
+    if options is not None and any(
+        convolutions[index].backend == "rust"  # type: ignore[union-attr]
+        for index in convolving
+    ):
+        # Sized as the tiles size it, whichever of them convolves first in this process
+        check_backend("rust", convolving_threads(options) * _worker_threads())
+    results: list[tuple[tuple[float, ...], tuple[float, ...] | None]] = [
+        ((), None)
+    ] * len(paths)
+    measured = measure_weights(
+        [paths[index] for index in plain],
         mode=mode,
         stride=stride,
         channels=channels,
-        threads=tile_threads(threads),
+        threads=threads,
     )
+    for index, values in zip(plain, measured, strict=True):
+        results[index] = (values, None)
+    if convolving:
+        noises = measure_convolved_weights(
+            [paths[index] for index in convolving],
+            [convolutions[index] for index in convolving],  # type: ignore[misc]
+            mode=mode,  # type: ignore[arg-type]
+            channels=channels,
+            threads=threads,
+        )
+        for index, noise in zip(convolving, noises, strict=True):
+            results[index] = (noise.weights, noise.rises)
+    return results
+
+
+def _log_noise_rises(
+    infos: list[ImageInfo],
+    rises: list[tuple[float, ...] | None],
+    planned: dict[Path, ImageConvolution],
+    beams: tuple[BeamShape, ...],
+) -> None:
+    """Log how far convolving each image raised the variance of its noise, against how far it raised the area of its beam, which would be the same for noise correlated as its beam is."""
+    for info, rise in zip(infos, rises, strict=True):
+        if rise is None:
+            continue
+        pairs = np.array(
+            [
+                (value, area_ratio(old, beams[channel]))
+                for channel, (value, old) in enumerate(
+                    zip(rise, planned[info.path].old_beams, strict=True)
+                )
+                if np.isfinite(value) and old.is_usable()
+            ]
+        )
+        if not len(pairs):
+            continue
+        spread = (
+            f" (from {pairs[:, 0].min():.3g} to {pairs[:, 0].max():.3g} over {len(pairs)} channels)"
+            if len(pairs) > 1
+            else ""
+        )
+        logger.info(
+            f"Convolving {info.path} raised the variance of its noise {np.median(pairs[:, 0]):.3g} times{spread}, "
+            f"and the area of its beam {np.median(pairs[:, 1]):.3g} times"
+        )
 
 
 def _results_in_order(futures: Iterable[Future[Any]]) -> list[Any]:
