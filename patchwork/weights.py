@@ -341,6 +341,12 @@ def measure_convolved_weights(
     each window is split into boxes, as large as ``local_box`` makes them for
     the beam convolved to, and a window is at least two boxes wide.
 
+    The windows are convolved with scipy, whatever the input's backend, each in
+    the thread that measures it: convolve-rs gains its speed from a pool of
+    threads that the tiles size for themselves, which ``threads`` measuring at
+    once would only queue for. Their images agree to rounding, and the noise
+    measured on them to about 1e-4.
+
     Args:
         paths (Sequence[str | Path]): The images or cubes
         convolutions (Sequence[InputConvolution]): How each is convolved
@@ -359,6 +365,9 @@ def measure_convolved_weights(
         (index, channel)
         for index, count in enumerate(counts)
         for channel in range(*(channels or slice(None)).indices(count)[:2])
+    ]
+    convolutions = [
+        convolution._replace(backend="scipy") for convolution in convolutions
     ]
 
     def measure(plane: tuple[int, int]) -> tuple[float, float]:

@@ -633,10 +633,10 @@ def _measure_weights(
 ) -> list[tuple[tuple[float, ...], tuple[float, ...] | None]]:
     """Measure the weights of the channels of some images or cubes in the threads a tile would be made with, with whichever backend.
 
-    An image with a convolution is measured on convolved windows of it
-    (``measure_convolved_weights``), and given how far convolving raised the
-    variance of each channel; any other on every ``stride``'th row, and given
-    None. Runs where the tiles are made, so ``threads`` of 0 is resolved there:
+    An image with a convolution is measured on windows of it convolved with
+    scipy (``measure_convolved_weights``), and given how far convolving raised
+    the variance of each channel; any other on every ``stride``'th row, and
+    given None. Runs where the tiles are made, so ``threads`` of 0 is resolved there:
     on a dask worker, to its CPUs over its threads.
     """
     threads = tile_threads(threads)
@@ -647,12 +647,6 @@ def _measure_weights(
         if convolution is not None and mode != "none"
     ]
     plain = [index for index in range(len(paths)) if index not in convolving]
-    if options is not None and any(
-        convolutions[index].backend == "rust"  # type: ignore[union-attr]
-        for index in convolving
-    ):
-        # Sized as the tiles size it, whichever of them convolves first in this process
-        check_backend("rust", convolving_threads(options) * _worker_threads())
     results: list[tuple[tuple[float, ...], tuple[float, ...] | None]] = [
         ((), None)
     ] * len(paths)

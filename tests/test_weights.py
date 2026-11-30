@@ -296,3 +296,30 @@ def test_local_mad_is_the_mad_without_emission(tmp_path: Path) -> None:
     [[mad]] = measure_weights([path], mode="mad")
     [[local]] = measure_weights([path], mode="local_mad")
     assert local == pytest.approx(mad, rel=0.03)
+
+
+def test_noise_windows_are_convolved_with_scipy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Measuring threads convolve their own windows with scipy, rather than queueing for convolve-rs's pool, whatever the input's backend."""
+    header = image_header(150.0, -30.0, size=600, cdelt=2 / 3600)
+    old, new = BeamShape(14.7, 10.3, 0), BeamShape(30, 30, 0)
+    old.to_header(header)
+    noise = interferometric_noise((600, 600), (0.1, 0.07), seed=8)
+    path = tmp_path / "a.fits"
+    fits.writeto(path, (noise / np.std(noise)).astype(np.float32)[None, None], header)
+    info = read_image_info(path)
+    planned = {path: image_convolution(info, (new,))}
+    scipy = input_convolution(info, planned, (new,), "scipy")
+    rust = input_convolution(info, planned, (new,), "rust")
+    assert scipy is not None
+    assert rust is not None
+
+    def no_convolve_rs() -> None:
+        msg = "convolve-rs was asked to convolve a noise window"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr("patchwork.convolve.convolve_rs", no_convolve_rs)
+    [from_rust] = measure_convolved_weights([path], [rust], threads=4)
+    [from_scipy] = measure_convolved_weights([path], [scipy], threads=4)
+    assert from_rust == from_scipy

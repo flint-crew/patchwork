@@ -158,7 +158,10 @@ patchwork mosaic beam*.fits --convolve natural --convolve-on-the-fly --output-ba
   `image_weight` chooses. With `local_mad` each window is split into boxes sized
   for the beam convolved to, and is at least two boxes wide (see
   [mosaicking](mosaicking.md)). Of an image of 7000² pixels, about a tenth is
-  convolved twice.
+  convolved twice. The windows are convolved with scipy whatever the backend,
+  each in the thread that measures it, as convolve-rs gains its speed from a
+  pool of threads sized for the tiles. Their images agree to rounding, and the
+  noise measured on them to about 1e-4.
 
   The noise cannot be found from the beams alone. Noise that is white noise
   convolved with an image's beam rises in variance by the ratio of the beams'

@@ -299,7 +299,10 @@ def test_noise_is_measured_as_the_convolved_files_measure_it(
         )
     # Each mosaic first groups its images with placeholder weights, to check them
     on_the_fly, from_files = given[1::2]
-    assert on_the_fly == [pytest.approx(values, rel=1e-4) for values in from_files]
+    # The noise windows are convolved with scipy whatever the backend, and the
+    # backends' images differ by about 2e-7 of their peak: 2e-4 of the noise
+    # of these images, whose sources are 1000 times it
+    assert on_the_fly == [pytest.approx(values, rel=3e-4) for values in from_files]
     ratio = area_ratio(BeamShape(36, 36, 0), BeamShape(90, 90, 0))
     native = measure_weights(noisy_images, mode="mad", stride=1)
     for scaled, measured in zip(native, from_files, strict=True):
