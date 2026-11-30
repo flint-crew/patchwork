@@ -396,6 +396,10 @@ def convolve_to_beam(
         else None
     )
 
+    # Why scipy, not convolve-rs, for such a window: its fade must count as
+    # partly missing data in the share, and convolve-rs knows only NaNs as
+    # missing, so it would take the window's cut edges as sharply missing. A
+    # weight map in convolve-rs's smooth would let it take these too
     if backend == "rust" and layout is None:
         # The kernel clipped above is passed as the beam it gives the image
         target = (

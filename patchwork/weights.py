@@ -366,6 +366,8 @@ def measure_convolved_weights(
         for index, count in enumerate(counts)
         for channel in range(*(channels or slice(None)).indices(count)[:2])
     ]
+    # Why scipy, not convolve-rs: convolve-rs's pool of threads is sized for the
+    # tiles, and these threads, measuring at once, would queue for it
     convolutions = [
         convolution._replace(backend="scipy") for convolution in convolutions
     ]
