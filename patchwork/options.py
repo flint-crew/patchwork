@@ -64,10 +64,16 @@ class WeightOptions(BaseOptions):
     """Weight by the primary beam squared, by a weight (an image or a single value), or by both"""
     weight_state: Literal["corrected", "inherent", "weighted"] = "inherent"
     """Whether inputs are corrected for the primary beam (``corrected``), still carry it (``inherent``), or are already weighted (``weighted``)"""
-    image_weight: Literal["mad", "std", "none"] = "mad"
-    """Without weight images, weight each input by its inverse variance from this noise statistic. With ``none`` every input weighs 1"""
+    image_weight: Literal["mad", "std", "local_mad", "none"] = "mad"
+    """Without weight images, weight each input by its inverse variance from this noise statistic: the median absolute deviation of its pixels (``mad``), their standard deviation (``std``), or the median of the variances of boxes of it, each from its median absolute deviation (``local_mad``). Smooth emission across much of an image, such as the Galactic plane, raises ``mad`` and ``std`` but little of ``local_mad``. With ``none`` every input weighs 1"""
     weight_stride: int = 8
     """Use every n'th row when measuring the noise of an input. Each plane is still read whole, which on file systems such as Lustre takes little longer than reading the rows alone"""
+    noise_box: int = 0
+    """The side in pixels of the boxes ``local_mad`` measures the noise in. 0 makes them 16 widths of the beam's major axis, and at least 256 pixels, so that noise correlated over a beam is not measured low"""
+    noise_grid: int = 4
+    """With ``convolve_on_the_fly``, the noise of each input is measured on this many windows along each axis, spread evenly over it and convolved as the tiles convolve them"""
+    noise_window: int = 512
+    """With ``convolve_on_the_fly``, the side in pixels of each window the noise is measured on. With ``local_mad`` a window is at least two boxes wide"""
     weight_map_type: Literal["weight", "variance", "rms"] = "weight"
     """What the values of weight images are"""
     noise_image: bool = False

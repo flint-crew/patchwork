@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -24,15 +25,92 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from patchwork.convolve import InputConvolution
-    from patchwork.io import Slices
+    from patchwork.io import BeamShape, Slices
+
+NoiseMode = Literal["mad", "std", "local_mad"]
+"""How the noise of an image is measured: the median absolute deviation (MAD) of its pixels, their standard deviation, or the median of the variances of boxes of it, each from its MAD"""
+
+
+LOCAL_BOX = 256
+"""The smallest side in pixels of the boxes ``local_mad`` measures noise in"""
+BOX_BEAMS = 16
+"""Beam widths across a ``local_mad`` box, enough that noise correlated over a beam is not measured low in it: at 8 widths it measured 2% low"""
+
+
+def local_box(
+    beam: BeamShape | None,
+    pixel_scale_matrix: NDArray[np.float64],
+    box: int = 0,
+) -> int:
+    """The side in pixels of the boxes ``local_mad`` measures the noise of an image in: ``box`` if given, else ``BOX_BEAMS`` widths of the beam's major axis, and at least ``LOCAL_BOX``."""
+    if box:
+        return box
+    if beam is None or not beam.is_usable():
+        return LOCAL_BOX
+    pixel_arcsec = math.sqrt(abs(np.linalg.det(pixel_scale_matrix))) * 3600
+    # Rounded first, so a whole number of pixels is not taken up by round-off
+    return max(
+        LOCAL_BOX, math.ceil(round(BOX_BEAMS * beam.bmaj_arcsec / pixel_arcsec, 6))
+    )
+
+
+def box_variances(
+    data: NDArray[np.floating], box: tuple[int, int]
+) -> NDArray[np.float64]:
+    """The variance of each box of (rows, columns) ``box`` tiling a (y, x) array, from the median absolute deviation of its finite pixels.
+
+    Boxes less than half finite are left out, as are the rows and columns past
+    the last whole box. An array smaller than a box is one box.
+    """
+    rows, cols = (
+        max(1, min(size, length)) for size, length in zip(box, data.shape, strict=True)
+    )
+    n_rows, n_cols = data.shape[0] // rows, data.shape[1] // cols
+    blocks = (
+        np.asarray(data[: n_rows * rows, : n_cols * cols], dtype=np.float64)
+        .reshape(n_rows, rows, n_cols, cols)
+        .swapaxes(1, 2)
+        .reshape(n_rows * n_cols, rows * cols)
+    )
+    usable = 2 * np.sum(np.isfinite(blocks), axis=1) >= rows * cols
+    if not np.any(usable):
+        return np.empty(0)
+    return np.asarray(mad_std(blocks[usable], axis=1, ignore_nan=True) ** 2)
+
+
+def local_noise_weight(data: NDArray[np.floating], box: tuple[int, int]) -> float:
+    """The inverse variance of an image from the median of the variances of the boxes of it (``box_variances``), or 0 if it has none.
+
+    Emission that is smooth across a box adds little to the spread of its
+    pixels about their median, so the boxes on it are outnumbered and the
+    median holds to the noise, as one MAD over the whole image does not.
+    """
+    return _inverse(box_variances(data, box))
+
+
+def _inverse(variances: NDArray[np.float64]) -> float:
+    """The inverse of the median variance, or 0 if there are none or it is not positive."""
+    if variances.size == 0:
+        return 0.0
+    variance = float(np.median(variances))
+    return 1.0 / variance if np.isfinite(variance) and variance > 0 else 0.0
 
 
 def image_noise_weight(
     data: NDArray[np.floating],
-    mode: Literal["mad", "std"] = "mad",
+    mode: NoiseMode = "mad",
     stride: int = 8,
+    box: int = LOCAL_BOX,
 ) -> float:
-    """The inverse variance of an image from the finite pixels of every ``stride``'th row, or 0 if it has none."""
+    """The inverse variance of an image from the finite pixels of every ``stride``'th row, or 0 if it has none.
+
+    With ``local_mad``, from boxes of ``box`` pixels of the image, which are
+    ``box / stride`` of the rows taken.
+    """
+    if mode == "local_mad":
+        return local_noise_weight(
+            np.asarray(data)[::stride], (math.ceil(box / stride), box)
+        )
     values = np.ravel(data[::stride])
     values = values[np.isfinite(values)]
     if values.size == 0:
@@ -44,13 +122,18 @@ def image_noise_weight(
 
 def measure_image_weight(
     path: str | Path,
-    mode: Literal["mad", "std", "none"] = "mad",
+    mode: NoiseMode | Literal["none"] = "mad",
     stride: int = 8,
+    box: int = 0,
 ) -> float:
-    """The inverse variance weight of an image file from every ``stride``'th row, or 1 when ``mode`` is ``none``."""
+    """The inverse variance weight of an image file from every ``stride``'th row, or 1 when ``mode`` is ``none``. ``local_mad`` measures boxes of ``box`` pixels, as ``local_box`` sizes them."""
     if mode == "none":
         return 1.0
     rows = read_plane(path, (slice(None, None, stride), slice(None)))
+    if mode == "local_mad":
+        info = read_image_info(path)
+        side = local_box(info.beam, info.wcs.pixel_scale_matrix, box)
+        return local_noise_weight(rows, (math.ceil(side / stride), side))
     return image_noise_weight(data=rows, mode=mode, stride=1)
 
 
@@ -111,10 +194,11 @@ def _every_row(path: str | Path, channel: int, stride: int) -> NDArray[np.float6
 
 def measure_weights(
     paths: Sequence[str | Path],
-    mode: Literal["mad", "std", "none"] = "mad",
+    mode: NoiseMode | Literal["none"] = "mad",
     stride: int = 8,
     channels: slice | None = None,
     threads: int = 1,
+    box: int = 0,
 ) -> list[tuple[float, ...]]:
     """The inverse variance weight of each channel of each of several images or cubes, from every ``stride``'th row, or 1 when ``mode`` is ``none``.
 
@@ -125,15 +209,17 @@ def measure_weights(
 
     Args:
         paths (Sequence[str | Path]): The images or cubes
-        mode (Literal["mad", "std", "none"], optional): How the noise is measured: the median absolute deviation, the standard deviation, or not at all. Defaults to "mad".
+        mode (NoiseMode | Literal["none"], optional): How the noise is measured (``NoiseMode``), or not at all. Defaults to "mad".
         stride (int, optional): Measure every ``stride``'th row. Defaults to 8.
         channels (slice | None, optional): The channels to measure. Defaults to None, every channel.
         threads (int, optional): The channels measured at once. Defaults to 1.
+        box (int, optional): The side in pixels of the boxes ``local_mad`` measures, or 0 to size them by each channel's beam (``local_box``). Defaults to 0.
 
     Returns:
         list[tuple[float, ...]]: The weight of each channel of each image, in the order of ``paths``
     """
-    counts = [read_image_info(path).n_channels for path in paths]
+    infos = [read_image_info(path) for path in paths]
+    counts = [info.n_channels for info in infos]
     if mode == "none":
         return [(1.0,) * count for count in counts]
     planes = [
@@ -145,6 +231,11 @@ def measure_weights(
     def measure(plane: tuple[int, int]) -> float:
         index, channel = plane
         rows = _every_row(paths[index], channel, stride)
+        if mode == "local_mad":
+            info = infos[index]
+            beam = info.channel_beams[channel] if info.channel_beams else info.beam
+            side = local_box(beam, info.wcs.pixel_scale_matrix, box)
+            return local_noise_weight(rows, (math.ceil(side / stride), side))
         return image_noise_weight(rows, mode=mode, stride=1)
 
     if threads > 1 and len(planes) > 1:
@@ -179,32 +270,40 @@ def measure_channel_weights(
     )[0]
 
 
-NOISE_WINDOW = 1024
-"""The side in pixels of each window of an image convolved on the fly to measure its noise"""
+NOISE_GRID = 4
+"""The windows along each axis of an image convolved on the fly that its noise is measured on"""
+NOISE_WINDOW = 512
+"""The side in pixels of each window of an image convolved on the fly that its noise is measured on"""
 
 
-def noise_windows(shape: tuple[int, int], size: int | None = None) -> list[Slices]:
-    """The (y, x) windows of an image convolved to measure its noise: four of ``size`` pixels square, centred a quarter and three quarters of the way along each axis.
+def noise_windows(
+    shape: tuple[int, int], size: int | None = None, grid: int | None = None
+) -> list[Slices]:
+    """The (y, x) windows of an image convolved to measure its noise: ``grid`` along each axis of ``size`` pixels square, spread evenly over it.
 
-    Along an axis shorter than two windows there is one, centred, and along one
-    shorter than a window it spans the axis.
+    An axis too short for ``grid`` windows has as many as fit, and one shorter
+    than a window has one spanning it.
 
     Args:
         shape (tuple[int, int]): The (ny, nx) shape of the image
         size (int | None, optional): The side of each window. Defaults to None, ``NOISE_WINDOW``.
+        grid (int | None, optional): The windows along each axis. Defaults to None, ``NOISE_GRID``.
 
     Returns:
         list[Slices]: The windows
     """
     size = size or NOISE_WINDOW
+    grid = grid or NOISE_GRID
 
     def spans(length: int) -> list[slice]:
         width = min(size, length)
-        centres = (
-            [length // 4, 3 * length // 4] if length >= 2 * size else [length // 2]
-        )
+        count = max(1, min(grid, length // width))
         starts = [
-            min(max(centre - width // 2, 0), length - width) for centre in centres
+            min(
+                max(round((index + 0.5) * length / count - width / 2), 0),
+                length - width,
+            )
+            for index in range(count)
         ]
         return [slice(start, start + width) for start in starts]
 
@@ -223,10 +322,12 @@ class ConvolvedNoise(NamedTuple):
 def measure_convolved_weights(
     paths: Sequence[str | Path],
     convolutions: Sequence[InputConvolution],
-    mode: Literal["mad", "std"] = "mad",
+    mode: NoiseMode = "mad",
     channels: slice | None = None,
     threads: int = 1,
     window: int | None = None,
+    grid: int | None = None,
+    box: int = 0,
 ) -> list[ConvolvedNoise]:
     """The inverse variance weight of each channel of images convolved on the fly, measured on convolved windows of them, as their tiles convolve them.
 
@@ -236,15 +337,19 @@ def measure_convolved_weights(
     to the image since. So it is measured, on the pixels of a few windows
     (``noise_windows``) convolved by ``read_convolved``, as the file pass
     measures it on the convolved image. The same pixels before they are
-    convolved give how far convolving raised the variance.
+    convolved give how far convolving raised the variance. With ``local_mad``
+    each window is split into boxes, as large as ``local_box`` makes them for
+    the beam convolved to, and a window is at least two boxes wide.
 
     Args:
         paths (Sequence[str | Path]): The images or cubes
         convolutions (Sequence[InputConvolution]): How each is convolved
-        mode (Literal["mad", "std"], optional): How the noise is measured: the median absolute deviation, or the standard deviation. Defaults to "mad".
+        mode (NoiseMode, optional): How the noise is measured. Defaults to "mad".
         channels (slice | None, optional): The channels to measure, every other one given no weight. Defaults to None, every channel.
         threads (int, optional): The channels measured at once. Defaults to 1.
         window (int | None, optional): The side of each window. Defaults to None, ``NOISE_WINDOW``.
+        grid (int | None, optional): The windows along each axis. Defaults to None, ``NOISE_GRID``.
+        box (int, optional): The side in pixels of the boxes ``local_mad`` measures, or 0 to size them by the beam each channel is convolved to. Defaults to 0.
 
     Returns:
         list[ConvolvedNoise]: The weight of each channel of each image, and how far convolving raised its variance, in the order of ``paths``
@@ -259,8 +364,15 @@ def measure_convolved_weights(
     def measure(plane: tuple[int, int]) -> tuple[float, float]:
         index, channel = plane
         convolution = convolutions[index]
-        after, before = [], []
-        for rows, cols in noise_windows(convolution.shape, window):
+        side = (
+            local_box(convolution.targets[channel], convolution.pixel_scale_matrix, box)
+            if mode == "local_mad"
+            else 0
+        )
+        size = max(window or NOISE_WINDOW, 2 * side)
+        after: list[NDArray[np.floating]] = []
+        before: list[NDArray[np.floating]] = []
+        for rows, cols in noise_windows(convolution.shape, size, grid):
             unconvolved = np.empty(
                 (1, rows.stop - rows.start, cols.stop - cols.start), dtype=np.float32
             )
@@ -271,10 +383,18 @@ def measure_convolved_weights(
                 convolution,
                 unconvolved=unconvolved,
             )
-            after.append(np.ravel(convolved))
-            before.append(np.ravel(unconvolved))
-        weight = image_noise_weight(np.concatenate(after), mode=mode, stride=1)
-        native = image_noise_weight(np.concatenate(before), mode=mode, stride=1)
+            if mode == "local_mad":
+                after.append(box_variances(convolved[0], (side, side)))
+                before.append(box_variances(unconvolved[0], (side, side)))
+            else:
+                after.append(np.ravel(convolved))
+                before.append(np.ravel(unconvolved))
+        if mode == "local_mad":
+            weight = _inverse(np.concatenate(after))
+            native = _inverse(np.concatenate(before))
+        else:
+            weight = image_noise_weight(np.concatenate(after), mode=mode, stride=1)
+            native = image_noise_weight(np.concatenate(before), mode=mode, stride=1)
         rise = native / weight if weight > 0 and native > 0 else np.nan
         return weight, rise
 

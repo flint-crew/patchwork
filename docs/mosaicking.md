@@ -121,10 +121,21 @@ gives the mosaic the lowest variance.
 Without weight images, `W` is the inverse variance of each input, measured from
 every `weight_stride`th row with the median absolute deviation
 (`image_weight="mad"`) or the standard deviation (`"std"`). With
-`image_weight="none"`, every input has a weight of 1. Weight images can hold
-weights, variances or rms values (`weight_map_type`). A linmos weights log can
-be given in place of a weight image: a `.txt` file with a `#Channel Weight`
-header and a weight for each channel, as flint writes them.
+`image_weight="none"`, every input has a weight of 1.
+
+Emission that is smooth across much of an image, such as the Galactic plane,
+raises both. With a band of emission 3σ bright across a sixth of an image, the
+MAD gave about half the right weight. `image_weight="local_mad"` measures the
+noise in boxes instead, and takes the median of their variances. Smooth emission
+adds little to the spread of the pixels of a box about their median, and the
+boxes on it are outnumbered, so the same band left the weight within a few
+percent. A box is `noise_box` pixels square, by default 16 widths of the beam's
+major axis and at least 256, as noise correlated over a beam is measured low in
+a smaller box. Emission over most of an image is beyond any measure from its own
+pixels; weights from the imaging, given with `--weights`, are the way then.
+Weight images can hold weights, variances or rms values (`weight_map_type`). A
+linmos weights log can be given in place of a weight image: a `.txt` file with a
+`#Channel Weight` header and a weight for each channel, as flint writes them.
 
 ### Primary beams
 

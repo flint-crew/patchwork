@@ -57,6 +57,7 @@ from patchwork.options import (
     MosaicOptions,
     PrimaryBeamOptions,
     RunOptions,
+    WeightOptions,
     add_mosaic_options_to_parser,
     create_mosaic_options_from_parser,
 )
@@ -623,7 +624,7 @@ def _build_beam_models(
 
 def _measure_weights(
     paths: list[Path],
-    mode: Literal["mad", "std", "none"],
+    mode: Literal["mad", "std", "local_mad", "none"],
     stride: int,
     channels: slice | None,
     threads: int,
@@ -655,12 +656,14 @@ def _measure_weights(
     results: list[tuple[tuple[float, ...], tuple[float, ...] | None]] = [
         ((), None)
     ] * len(paths)
+    noise = options.weight if options is not None else WeightOptions()
     measured = measure_weights(
         [paths[index] for index in plain],
         mode=mode,
         stride=stride,
         channels=channels,
         threads=threads,
+        box=noise.noise_box,
     )
     for index, values in zip(plain, measured, strict=True):
         results[index] = (values, None)
@@ -671,9 +674,12 @@ def _measure_weights(
             mode=mode,  # type: ignore[arg-type]
             channels=channels,
             threads=threads,
+            window=noise.noise_window,
+            grid=noise.noise_grid,
+            box=noise.noise_box,
         )
-        for index, noise in zip(convolving, noises, strict=True):
-            results[index] = (noise.weights, noise.rises)
+        for index, measured_noise in zip(convolving, noises, strict=True):
+            results[index] = (measured_noise.weights, measured_noise.rises)
     return results
 
 

@@ -267,12 +267,14 @@ def test_in_processes(noisy_images: list[Path], tmp_path: Path) -> None:
     assert_same_mosaic(got, expected)
 
 
+@pytest.mark.parametrize("mode", ["mad", "local_mad"])
 def test_noise_is_measured_as_the_convolved_files_measure_it(
     noisy_images: list[Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     backend: ConvolveBackend,
+    mode: str,
 ) -> None:
     """Each image's weight on the fly is that of its noise as convolved, as the file pass measures it on the convolved file.
 
@@ -291,7 +293,7 @@ def test_noise_is_measured_as_the_convolved_files_measure_it(
         both_ways(
             noisy_images,
             tmp_path,
-            MosaicOptions(weight=WeightOptions(image_weight="mad", weight_stride=1)),
+            MosaicOptions(weight=WeightOptions(image_weight=mode, weight_stride=1)),  # type: ignore[arg-type]
             RunOptions(convolve="total"),
             ConvolveOptions(target_beam=(90, 90, 0), convolve_backend=backend),
         )

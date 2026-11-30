@@ -18,7 +18,9 @@ from patchwork.convolve import (
 )
 from patchwork.io import BeamShape, read_image_info, readable_location
 from patchwork.weights import (
+    box_variances,
     image_noise_weight,
+    local_box,
     measure_convolved_weights,
     measure_image_weight,
     measure_weights,
@@ -136,15 +138,43 @@ def test_measure_weights_of_data_astropy_reads(
 
 
 def test_noise_windows() -> None:
-    """Four windows a quarter and three quarters of the way along each axis, or one, centred or spanning an axis too short for more."""
-    assert noise_windows((4000, 3000)) == [
-        (slice(488, 1512), slice(238, 1262)),
-        (slice(488, 1512), slice(1738, 2762)),
-        (slice(2488, 3512), slice(238, 1262)),
-        (slice(2488, 3512), slice(1738, 2762)),
+    """A grid of windows spread evenly over an image, as many along an axis as fit, or one spanning an axis shorter than a window."""
+    windows = noise_windows((7192, 7192))
+    assert len(windows) == 16
+    starts = sorted({rows.start for rows, _ in windows})
+    assert starts == [643, 2441, 4239, 6037]
+    assert {rows.stop - rows.start for rows, _ in windows} == {512}
+    # Four windows of 512 tile an axis of 2048
+    assert sorted({cols.start for _, cols in noise_windows((2048, 2048))}) == [
+        0,
+        512,
+        1024,
+        1536,
     ]
-    assert noise_windows((300, 1500)) == [(slice(0, 300), slice(238, 1262))]
-    assert len(noise_windows((300, 1500), size=100)) == 4
+    assert noise_windows((300, 1100)) == [
+        (slice(0, 300), slice(19, 531)),
+        (slice(0, 300), slice(569, 1081)),
+    ]
+    assert len(noise_windows((4000, 4000), size=256, grid=6)) == 36
+
+
+def test_local_box() -> None:
+    """16 widths of the beam, at least 256 pixels, unless given."""
+    pixel_scale = np.diag([-2 / 3600, 2 / 3600])
+    assert local_box(BeamShape(30, 20, 0), pixel_scale) == 256
+    assert local_box(BeamShape(60, 20, 0), pixel_scale) == 480
+    assert local_box(None, pixel_scale) == 256
+    assert local_box(BeamShape(60, 20, 0), pixel_scale, box=100) == 100
+
+
+def test_box_variances() -> None:
+    """A box at least half blank is left out, and an array smaller than a box is one box."""
+    data = np.random.default_rng(0).normal(0, 2, (64, 96))
+    data[:32, :32] = np.nan
+    variances = box_variances(data, (32, 32))
+    assert len(variances) == 5
+    assert np.median(variances) == pytest.approx(4, rel=0.15)
+    assert len(box_variances(data, (100, 100))) == 1
 
 
 def interferometric_noise(
@@ -207,3 +237,62 @@ def test_convolved_noise_is_measured_on_windows(
         assert measured.rises[0] == pytest.approx(area_ratio(old, new), rel=0.03)
     else:
         assert measured.rises[0] < 0.8 * area_ratio(old, new)
+
+
+def emission_band(shape: tuple[int, int], amplitude: float) -> np.ndarray:
+    """Smooth emission like the Galactic plane: a band across an image, a sixth of it high, its brightness varying along it on scales of hundreds of pixels."""
+    y = np.arange(shape[0])[:, None]
+    x = np.arange(shape[1])[None, :]
+    along = 1 + 0.5 * np.sin(2 * np.pi * x / 450 + 1) * np.cos(2 * np.pi * x / 850)
+    across = np.exp(-0.5 * ((y - shape[0] / 4) / (shape[0] / 20)) ** 2)
+    return np.asarray(amplitude * across * along)
+
+
+def test_local_mad_holds_to_the_noise_under_smooth_emission(tmp_path: Path) -> None:
+    """A band of smooth emission across an image raises the MAD of its pixels, but little of the median of the MADs of boxes of it, as it is or convolved on the fly."""
+    size = 2048
+    header = image_header(150.0, -30.0, size=size, cdelt=2 / 3600)
+    old, new = BeamShape(14.7, 10.3, 0), BeamShape(30, 30, 0)
+    old.to_header(header)
+    noise = interferometric_noise((size, size), (0.1, 0.07), seed=4)
+    noise /= np.std(noise)
+    path = tmp_path / "band.fits"
+    image = (noise + emission_band((size, size), 3.0)).astype(np.float32)
+    fits.writeto(path, image[None, None], header)
+    truth = image_noise_weight(noise, stride=1)
+
+    [[mad]] = measure_weights([path], mode="mad")
+    [[local]] = measure_weights([path], mode="local_mad")
+    assert mad < 0.8 * truth
+    assert local == pytest.approx(truth, rel=0.1)
+    assert measure_image_weight(path, mode="local_mad") == pytest.approx(local)
+
+    info = read_image_info(path)
+    convolution = input_convolution(
+        info, {path: image_convolution(info, (new,))}, (new,)
+    )
+    assert convolution is not None
+    convolved_truth = image_noise_weight(
+        convolve_to_beam(
+            noise.astype(np.float32), old, new, info.wcs.pixel_scale_matrix
+        ),
+        stride=1,
+    )
+    [on_the_fly] = measure_convolved_weights([path], [convolution], mode="mad")
+    [on_the_fly_local] = measure_convolved_weights(
+        [path], [convolution], mode="local_mad"
+    )
+    assert on_the_fly.weights[0] < 0.8 * convolved_truth
+    assert on_the_fly_local.weights[0] == pytest.approx(convolved_truth, rel=0.1)
+
+
+def test_local_mad_is_the_mad_without_emission(tmp_path: Path) -> None:
+    """On noise alone the two agree."""
+    header = image_header(150.0, -30.0, size=2048, cdelt=2 / 3600)
+    BeamShape(14.7, 10.3, 0).to_header(header)
+    noise = interferometric_noise((2048, 2048), (0.1, 0.07), seed=6)
+    path = tmp_path / "noise.fits"
+    fits.writeto(path, (noise / np.std(noise)).astype(np.float32)[None, None], header)
+    [[mad]] = measure_weights([path], mode="mad")
+    [[local]] = measure_weights([path], mode="local_mad")
+    assert local == pytest.approx(mad, rel=0.03)

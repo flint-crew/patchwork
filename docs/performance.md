@@ -188,11 +188,11 @@ the threads that read it.
   each channel's common beam. `--fits-writer workers` makes strips only a few
   rows high, which can convolve several times what they keep, so patchwork warns
   of it; tiles or zarr chunks waste less.
-- **Noise.** Each channel of each input has its noise measured on four convolved
-  windows of 1024² pixels, in the tasks that otherwise measure it on every
-  eighth row. That is about a tenth of a 7000² image convolved again, and, from
-  a FITS cube, several times the reading of the rows, as each window is about
-  1100 short runs of a row.
+- **Noise.** Each channel of each input has its noise measured on 16 convolved
+  windows of 512² pixels, in the tasks that otherwise measure it on every eighth
+  row. That is about a tenth of a 7000² image convolved again, and, from a FITS
+  cube, several times the reading of the rows, as each window is about 570 short
+  runs of a row.
 - **Threads.** The convolution joins the reading, so a fused tile that convolves
   gives its kernels half its threads, rather than 5 of 8, and the other half
   read and convolve. `--kernel-threads` sets the split. Convolving a 1024-pixel

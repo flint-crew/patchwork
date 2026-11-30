@@ -130,11 +130,14 @@ patchwork mosaic beam*.fits --convolve natural --convolve-on-the-fly --output-ba
   long as scipy for a tile-sized window, and gains its speed from its own
   threads, which are sized to the tile's reading threads (see
   [performance](performance.md)).
-- **The noise** of each input is measured on four windows of 1024 pixels square,
-  a quarter and three quarters of the way along each axis, convolved as the
-  tiles convolve them (`patchwork.weights.measure_convolved_weights`). The
-  median absolute deviation of their pixels is the noise the convolved file
-  would have. Of an image of 7000² pixels, about a tenth is convolved twice.
+- **The noise** of each input is measured on a grid of 4 by 4 windows of 512
+  pixels square (`noise_grid`, `noise_window`), spread evenly over it and
+  convolved as the tiles convolve them
+  (`patchwork.weights.measure_convolved_weights`), with the statistic
+  `image_weight` chooses. With `local_mad` each window is split into boxes sized
+  for the beam convolved to, and is at least two boxes wide (see
+  [mosaicking](mosaicking.md)). Of an image of 7000² pixels, about a tenth is
+  convolved twice.
 
   The noise cannot be found from the beams alone. Noise that is white noise
   convolved with an image's beam rises in variance by the ratio of the beams'
