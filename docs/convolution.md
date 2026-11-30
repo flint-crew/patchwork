@@ -113,14 +113,18 @@ patchwork mosaic beam*.fits --convolve natural --convolve-on-the-fly --output-ba
 - **A kernel that rings** is read with a margin of 64 pixels instead. A kernel
   under about 1.5 pixels of sigma along some axis is cut off at the highest
   frequency the pixels hold while it is still large there, so its tails fall
-  slowly, as about one over the distance. `natural` gives such a kernel to the
-  input whose beam sets a channel's common beam, which needs only a little more.
-  The edges of a window cut through the sky, and those tails would carry a sharp
-  cut into the window. So over the outer half of the margin beyond the kernel's
-  reach of the pixels kept, the window is faded smoothly to nothing at each edge
-  that cuts through the sky, which leaves the tails almost nothing to carry. The
-  inner half is left as it is, so that a sharp edge of NaNs there reaches the
-  pixels kept as it does in the whole image.
+  slowly, as about one over the distance. A kernel this narrow is one whose beam
+  convolved to is only a little wider than the input's. In `natural` mode the
+  common beam only just encloses beams that are much alike, so nearly every
+  input's kernel rings: 35 of 36 ASKAP-like beams of 15" by 12" at 2.5" pixels,
+  and all 36 beams of a RACS field convolved to 0.2" above their common beam. A
+  target well above the beams, such as 30" by 20" for beams of 25" by 11",
+  avoids it. The edges of a window cut through the sky, and those tails would
+  carry a sharp cut into the window. So over the outer half of the margin beyond
+  the kernel's reach of the pixels kept, the window is faded smoothly to nothing
+  at each edge that cuts through the sky, which leaves the tails almost nothing
+  to carry. The inner half is left as it is, so that a sharp edge of NaNs there
+  reaches the pixels kept as it does in the whole image.
 
   The same tails carry the share of a pixel's kernel that falls on missing data
   far from the image's edges and NaNs. So near them a window is set as the whole

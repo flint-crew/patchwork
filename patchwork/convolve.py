@@ -1030,10 +1030,17 @@ difference from the whole image over windows covering it was 8e-6 to 1.5e-4 of
 the brightest source, depending on the kernel, with blanking the same, while
 the whole image itself moved by 1e-6 to 8e-5 with a border 300 pixels wider.
 With a margin of 128 pixels the windows were 2e-6 to 9e-5 off. Cut sharply,
-without the fade, windows were up to 25 times further off. In ``natural`` mode it is mostly the input that sets each
-channel's common beam whose kernel rings, so the margin costs little. A kernel
-that does not ring agrees with the whole image to float32 round-off with its
-reach alone.
+without the fade, windows were up to 25 times further off.
+
+A kernel rings where it is under about 3.5 pixels wide (1.5 pixels of sigma)
+along some axis, as when the beam convolved to is only a little wider than the
+input's. In ``natural`` mode the common beam only just encloses beams that are
+much alike, so nearly every input's kernel rings: 35 of 36 ASKAP-like beams of
+15" by 12", at 2.5" pixels, and all 36 beams of a RACS field convolved to 0.2"
+above their common beam. The margin is then 27% more work for tiles of 1024
+pixels, and 125% for zarr chunks of 256. A target well above the beams, such as
+30" by 20" for beams of 25" by 11", gives kernels that do not ring, and that
+agree with the whole image to float32 round-off with their reach alone.
 """
 
 

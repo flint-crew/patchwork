@@ -184,10 +184,12 @@ the threads that read it.
 - **Work.** The margin is read and convolved again by each tile it borders. A
   reach of 16 pixels is about 6% more for 1024-pixel tiles, 13% for 512, and 27%
   for zarr chunks of 256. The 64 pixels of a kernel that rings are 27% more for
-  1024-pixel tiles, but in `natural` mode that is mostly the one input that sets
-  each channel's common beam. `--fits-writer workers` makes strips only a few
-  rows high, which can convolve several times what they keep, so patchwork warns
-  of it; tiles or zarr chunks waste less.
+  1024-pixel tiles and 125% for zarr chunks of 256, and in `natural` mode nearly
+  every input's kernel rings, as the common beam only just encloses beams that
+  are much alike (see [convolution](convolution.md)). A target beam well above
+  the inputs' avoids it. `--fits-writer workers` makes strips only a few rows
+  high, which can convolve several times what they keep, so patchwork warns of
+  it; tiles or zarr chunks waste less.
 - **Noise.** Each channel of each input has its noise measured on 16 convolved
   windows of 512² pixels, in the tasks that otherwise measure it on every eighth
   row. That is about a tenth of a 7000² image convolved again, and, from a FITS
