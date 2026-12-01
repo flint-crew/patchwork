@@ -80,11 +80,13 @@ its header, and those on one pixel grid are taken to be one beam. The mosaics
 are labelled by Stokes parameter, such as `field.i.mosaic.fits` and
 `field.qu.weight.fits`, or `field.i.cube.fits` for cubes.
 
-Two dependencies are optional: numba, which speeds up the resampling, and zarr,
-which is needed for zarr output.
+Three dependencies are optional: numba, which speeds up the resampling;
+convolve-rs, the `rust` convolution backend; and zarr, which is needed for zarr
+output. Each can be installed by name, or all three with `all`.
 
 ```bash
 pip install "askap-patchwork[numba,zarr]"
+pip install "askap-patchwork[all]"
 ```
 
 ## Installation

@@ -42,6 +42,7 @@ dependencies = [
 numba = ["numba>=0.61"]
 rust = ["convolve-rs>=3.0.3"]
 zarr = ["zarr>=3"]
+all = ["askap-patchwork[numba,rust,zarr]"]
 
 [project.urls]
 Homepage = "https://github.com/flint-crew/patchwork"
