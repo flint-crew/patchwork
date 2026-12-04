@@ -43,7 +43,7 @@ def available_cpus() -> int:
     return max(count or 1, 1)
 
 
-def _worker_threads() -> int:
+def worker_threads() -> int:
     """The threads of the dask worker this is a task of, which run that many tasks at once, or 1 outside a dask worker."""
     # A task of a dask worker has distributed imported, so it is not imported here
     distributed = sys.modules.get("distributed")
@@ -80,7 +80,7 @@ def tile_threads(requested: int) -> int:
     if requested < 0:
         msg = f"tile_threads is {requested}, but must be 0 or more"
         raise ValueError(msg)
-    return max(1, requested or available_cpus() // _worker_threads())
+    return max(1, requested or available_cpus() // worker_threads())
 
 
 def _keys_cubic(distance: NDArray[np.float64]) -> NDArray[np.float64]:

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple, TypeAlias
 
 from capn_crunch import BaseOptions, add_options_to_parser, create_options_from_parser
 
 if TYPE_CHECKING:
     from argparse import ArgumentParser, Namespace
+
+ConvolveBackend: TypeAlias = Literal["scipy", "rust"]
 
 
 class FrameOptions(BaseOptions):
@@ -160,8 +162,8 @@ class ConvolveOptions(BaseOptions):
     """Epsilon of the common beam search"""
     suffix: str = "conv"
     """Suffix inserted before ``.fits`` in the names of convolved images"""
-    convolve_backend: Literal["scipy", "rust"] = "scipy"
-    """Convolve with scipy, or with convolve-rs, which is faster on large images and is installed with ``pip install askap-patchwork[rust]``. Their images agree to within rounding, but the common beams they find can differ by a step of their rounding (0.1 arcsec, 0.01 deg)"""
+    convolve_backend: ConvolveBackend = "scipy"
+    """Convolve with scipy, or with convolve-rs, faster on large images (``pip install askap-patchwork[rust]``)"""
 
 
 class RotateOptions(BaseOptions):
