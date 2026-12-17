@@ -59,6 +59,7 @@ repos:
         additional_dependencies:
           - numpy
           - capn-crunch
+          - dafits>=3.2.1
           - pytest-stub
 
   - repo: https://github.com/codespell-project/codespell
