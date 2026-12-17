@@ -10,11 +10,11 @@ import numpy as np
 from astropy.stats import mad_std
 
 from patchwork.io import (
+    fits_data,
     read_block,
     read_image_info,
     read_plane,
     read_rows,
-    readable_location,
 )
 
 if TYPE_CHECKING:
@@ -73,27 +73,28 @@ NOISE_READ_BYTES = 64 * 2**20
 def _every_row(path: str | Path, channel: int, stride: int) -> NDArray[np.float64]:
     """Every ``stride``'th row of one channel of an image or cube, from the first, as (y, x).
 
-    Plain float32 data are read whole, in runs of whole rows of up to
+    Data stored as they are, not scaled or compressed, are read whole, in runs of whole rows of up to
     ``NOISE_READ_BYTES``, and the rows taken from them, as on a file system
     such as Lustre a read of a few MB takes little longer than one of a single
     row. Other data are read through astropy.
     """
-    location = readable_location(path)
-    if location is None:
+    data = fits_data(path)
+    if not data.location.direct:
         block = read_block(
             path,
             region=(slice(None, None, stride), slice(None)),
             channels=slice(channel, channel + 1),
         )
         return np.asarray(block[0], dtype=np.float64)
-    n_rows, n_columns = location.shape[-2:]
+    n_rows, n_columns = data.shape[-2:]
+    row_bytes = n_columns * np.dtype(data.location.stored).itemsize
     # A whole number of strides, so each run starts on a row that is kept
-    at_once = max(stride, NOISE_READ_BYTES // (4 * n_columns) // stride * stride)
+    at_once = max(stride, NOISE_READ_BYTES // row_bytes // stride * stride)
     return np.concatenate(
         [
             np.asarray(
                 read_rows(
-                    location,
+                    data,
                     slice(first, min(first + at_once, n_rows)),
                     channel,
                     step=stride,

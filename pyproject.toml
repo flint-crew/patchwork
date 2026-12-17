@@ -31,6 +31,7 @@ dynamic = ["version"]
 dependencies = [
     "astropy>=7.2.0",
     "capn-crunch>=1.2.0",
+    "dafits>=3.2.1",
     "dask[distributed]>=2025.1.0",
     "numpy>=2.0.0",
     "pyyaml>=6.0",

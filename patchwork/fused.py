@@ -34,7 +34,7 @@ from patchwork import fused_kernels as kernels
 from patchwork.combine import TileSums
 from patchwork.coordinates import east_north, map_to_input, tile_coordinates
 from patchwork.frame import tile_region
-from patchwork.io import read_window
+from patchwork.io import read_block
 from patchwork.logging import logger
 from patchwork.polarisation import STOKES_CODES
 from patchwork.resample import input_region, kernel_width, tile_threads
@@ -335,7 +335,7 @@ def _read_input(
     ]
 
     def read(index: int, run: slice) -> None:
-        read_window(
+        read_block(
             paths[index],
             window,
             slice(first + run.start, first + run.stop),

@@ -27,10 +27,11 @@ For each input that covers a tile, patchwork:
 - Convolution pads each image to a size the FFT handles efficiently. flint's
   default images are 10128 pixels across, and 10128 has a prime factor of 211;
   padding makes their convolution 1.6 times faster.
-- Noise is measured from every `weight_stride`th row. Each plane of a plain
-  float32 image is still read whole, in reads of up to 64 MB of rows, and the
-  rows taken from it: on Lustre a read of a few MB takes little longer than a
-  read of one row, so reading the rows alone, through a memory map, is slower.
+- Noise is measured from every `weight_stride`th row. Each plane of an image
+  that is not scaled or compressed is still read whole, in reads of up to 64 MB
+  of rows, and the rows taken from it: on Lustre a read of a few MB takes little
+  longer than a read of one row, so reading the rows alone, through a memory
+  map, is slower.
 - Only the holography planes that are used are read, each with one read, and
   each is kept: the Stokes parameters of a beam, and its beams built with other
   rotations as the mosaic is planned, read it once. The planes nearest each
@@ -209,8 +210,8 @@ machine. They have not been timed on a cluster node, or reading from a parallel
 file system, where reading the inputs may take longer than computing with them.
 
 The fused kernels follow the numpy code, and their mosaics agree with those of
-the other backends to round-off (the taps of a pixel are summed row by row).
-Three things differ:
+the other backends to round-off (the taps of a pixel are summed row by row). Two
+things differ:
 
 - An input weighted by weight images is added as the `numba` backend adds it,
   because the kernels do not interpolate weights. Weights logs and measured
@@ -219,9 +220,6 @@ Three things differ:
   parallel kernels at once, so Python threads that each make a tile
   (`--max-workers`, or a dask worker with several threads) take turns at numba's
   threads, and read and write while they wait.
-- Each plain float32 FITS input has its header parsed once in each process, and
-  is then read from a memory map without holding the GIL. Any other file is read
-  as the other backends read it.
 
 ## Choosing how to run
 

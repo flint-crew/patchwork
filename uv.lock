@@ -44,6 +44,7 @@ source = { editable = "." }
 dependencies = [
     { name = "astropy" },
     { name = "capn-crunch" },
+    { name = "dafits" },
     { name = "dask", extra = ["distributed"] },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -103,6 +104,7 @@ requires-dist = [
     { name = "astropy", specifier = ">=7.2.0" },
     { name = "capn-crunch", specifier = ">=1.2.0" },
     { name = "convolve-rs", marker = "extra == 'rust'", specifier = ">=3.0.3" },
+    { name = "dafits", specifier = ">=3.2.1" },
     { name = "dask", extras = ["distributed"], specifier = ">=2025.1.0" },
     { name = "numba", marker = "extra == 'numba'", specifier = ">=0.61" },
     { name = "numpy", specifier = ">=2.0.0" },
@@ -797,6 +799,21 @@ wheels = [
 ]
 
 [[package]]
+name = "dafits"
+version = "3.2.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "astropy" },
+    { name = "dask", extra = ["array"] },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/41/fc/deccb575928a5ba68623e3c4c008964a373da6e4c0932410c8dd22a104e1/dafits-3.2.1.tar.gz", hash = "sha256:fcd370c59cfab1b66d084c5e715a0727c7a209279a0f1de1ae9c45a2ccb30fec", size = 925607, upload-time = "2026-12-17T09:37:57.18Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/20/99/ee32a820fa28a4b4bb1ce25220a538c56fccf8b5fbf705282ab8b6314338/dafits-3.2.1-py3-none-any.whl", hash = "sha256:65a3f547087ce3e2efd14dc184114a91402b32029d403b8688c7f8addf88deec", size = 56852, upload-time = "2026-12-17T09:37:55.693Z" },
+]
+
+[[package]]
 name = "dask"
 version = "2026.8.0"
 source = { registry = "https://pypi.org/simple" }
@@ -816,6 +833,10 @@ wheels = [
 ]
 
 [package.optional-dependencies]
+array = [
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
 distributed = [
     { name = "distributed" },
 ]
