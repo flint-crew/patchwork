@@ -7,7 +7,7 @@ import pytest
 from astropy.io import fits
 
 import patchwork.weights
-from patchwork.io import readable_location
+from patchwork.io import fits_data
 from patchwork.weights import (
     image_noise_weight,
     measure_image_weight,
@@ -115,10 +115,16 @@ def test_measure_weights_as_rows_read_alone(
 def test_measure_weights_of_data_astropy_reads(
     make_image: ImageFactory, tmp_path: Path
 ) -> None:
-    """Data that cannot be read straight from the file, such as float64, are measured through astropy, to the same weights."""
+    """Data stored in another type, read straight from the file, or compressed, read through astropy, are measured to the same weights."""
+    import gzip  # noqa: PLC0415
+
     path = make_image("image.fits", 150.0, -30.0, noise=0.1)
     with fits.open(path) as hdul:
         double = tmp_path / "double.fits"
         fits.writeto(double, hdul[0].data.astype(np.float64), hdul[0].header)
-    assert readable_location(double) is None
+    zipped = tmp_path / "zipped.fits.gz"
+    zipped.write_bytes(gzip.compress(path.read_bytes()))
+    assert fits_data(double).location.direct
+    assert not fits_data(zipped).location.direct
     assert measure_weights([double]) == measure_weights([path])
+    assert measure_weights([zipped]) == measure_weights([path])

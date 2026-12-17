@@ -9,10 +9,11 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import numpy as np
 from astropy.constants import c as speed_of_light
 from astropy.io import fits
+from dafits.core import DataLocation, locate_in_hdulist
 from scipy.ndimage import map_coordinates
 
 from patchwork.coordinates import offsets, unit_vectors
-from patchwork.io import DataLocation, read_plane_at, readable_location
+from patchwork.io import read_plane_at
 from patchwork.logging import logger
 
 if TYPE_CHECKING:
@@ -288,8 +289,8 @@ class _CubeLayout(NamedTuple):
 
     shape: tuple[int, ...]
     """The shape of the data, in numpy order: (beam, stokes, freq, y, x), or (beam, freq, y, x)"""
-    location: DataLocation | None
-    """Where the data lies in the file, if a plane can be read straight from it"""
+    location: DataLocation
+    """Where the data lie in the file"""
     centre_pixel: tuple[float, float]
     """Zero-based (x, y) pixel of the beam centre"""
     pixel_scale_rad: tuple[float, float]
@@ -313,6 +314,7 @@ def _cube_layout(holography_cube: Path, stamp: tuple[int, int]) -> _CubeLayout: 
     """
     with fits.open(holography_cube) as hdul:
         header = hdul[0].header
+        location = locate_in_hdulist(hdul, holography_cube, 0)
     naxis = int(header["NAXIS"])
     shape = tuple(int(header[f"NAXIS{number}"]) for number in range(naxis, 0, -1))
     n_freq, ny, nx = shape[-3:]
@@ -328,7 +330,7 @@ def _cube_layout(holography_cube: Path, stamp: tuple[int, int]) -> _CubeLayout: 
     )
     return _CubeLayout(
         shape=shape,
-        location=readable_location(holography_cube),
+        location=location,
         centre_pixel=(float(x0), float(y0)),
         pixel_scale_rad=(
             float(np.radians(header["CDELT1"])),
@@ -350,19 +352,15 @@ def _cube_plane(
 
     Each plane is read once and kept, as the inputs that share a beam, such as
     its Stokes parameters, and the beams of one input built with different
-    rotations, all use it. A plane of plain float32 data is one run of bytes,
-    read with one call, which on a file system such as Lustre is far quicker
+    rotations, all use it. A plane of data stored as they are is one run of
+    bytes, read with one call, which on a file system such as Lustre is far quicker
     than reading it through a memory map, a page at a time.
     """
     layout = _cube_layout(holography_cube, stamp)
     index = (
         (beam_number, stokes, plane) if len(layout.shape) == 5 else (beam_number, plane)
     )
-    if layout.location is not None:
-        data: NDArray[np.floating] = read_plane_at(layout.location, index)
-    else:
-        with fits.open(holography_cube, memmap=True) as hdul:
-            data = np.array(hdul[0].data[index], dtype=np.float64)
+    data = read_plane_at(layout.location, index)
     # Shared by every caller, so none may change it
     data.flags.writeable = False
     return data

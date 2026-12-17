@@ -11,13 +11,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 
-from patchwork.io import (
-    create_output_fits,
-    data_location,
-    read_rows,
-    write_rows,
-    write_tile_rows,
-)
+from patchwork.io import create_output_fits, fits_data, read_rows, write_block
 from patchwork.logging import logger
 from patchwork.tile import TileResult
 from patchwork.write import _duration, bounded_results, logged_progress, write_tiles
@@ -154,22 +148,24 @@ def test_rows_written_in_place(tmp_path: Path, axes: str) -> None:
     """Rows are written where astropy finds them, and nothing else in the file changes."""
     path = create_output_fits(tmp_path / "out.fits", strip_test_header(axes))
     before = path.read_bytes()
-    location = data_location(path)
+    output = fits_data(path)
     channels = slice(1, 3) if axes != "none" else slice(0, 1)
     block = np.arange(
         (channels.stop - channels.start) * 3 * 5, dtype=np.float32
     ).reshape(-1, 3, 5)
-    write_rows(location, slice(2, 5), channels, block)
+    write_block(output, (slice(2, 5), slice(None)), block, channels)
 
     with fits.open(path) as hdul:
         data = np.asarray(hdul[0].data).reshape(-1, 7, 5)
-    expected = np.zeros((location.n_channels, 7, 5), dtype=np.float32)
+    expected = np.zeros((output.n_channels, 7, 5), dtype=np.float32)
     expected[channels, 2:5] = block
     assert np.array_equal(data, expected)
-    assert path.read_bytes()[: location.offset] == before[: location.offset]
-    assert np.array_equal(read_rows(location, slice(2, 5), channels.start), block[0])
+    assert (
+        path.read_bytes()[: output.location.offset] == before[: output.location.offset]
+    )
+    assert np.array_equal(read_rows(output, slice(2, 5), channels.start), block[0])
     assert np.array_equal(
-        read_rows(location, slice(1, 7), channels.start, step=2),
+        read_rows(output, slice(1, 7), channels.start, step=2),
         expected[channels.start, 1:7:2],
     )
 
@@ -180,30 +176,36 @@ def test_rows_written_in_place(tmp_path: Path, axes: str) -> None:
         (slice(6, 8), slice(0, 1), (1, 2, 5)),
         (
             slice(0, 1),
-            slice(0, location.n_channels + 1),
-            (location.n_channels + 1, 1, 5),
+            slice(0, output.n_channels + 1),
+            (output.n_channels + 1, 1, 5),
         ),
     ):
         with pytest.raises(ValueError, match="does not fill"):
-            write_rows(location, rows, channels, np.zeros(shape))
+            write_block(output, (rows, slice(None)), np.zeros(shape), channels)
 
 
-def test_rows_only_of_float32(tmp_path: Path) -> None:
+def test_rows_written_into_any_stored_type(tmp_path: Path) -> None:
     path = tmp_path / "double.fits"
     fits.writeto(path, np.zeros((7, 5)), strip_test_header("none"))
-    with pytest.raises(ValueError, match="not plain float32"):
-        data_location(path)
+    block = np.arange(15.0).reshape(1, 3, 5) / 7
+    write_block(fits_data(path), (slice(2, 5), slice(None)), block)
+    assert np.array_equal(fits.getdata(path)[2:5], block[0])
 
 
 def test_neighbouring_strips_written_at_once(tmp_path: Path) -> None:
     """Strips one row high, sharing every block of the file, are each written whole by many writers at once."""
     path = create_output_fits(tmp_path / "out.fits", strip_test_header("freq_stokes"))
-    location = data_location(path)
+    output = fits_data(path)
     calls = [(row, channel) for row in range(7) for channel in range(3)] * 20
 
     def write(row: int, channel: int) -> None:
         block = np.full((1, 1, 5), 10 * channel + row, dtype=np.float32)
-        write_rows(location, slice(row, row + 1), slice(channel, channel + 1), block)
+        write_block(
+            output,
+            (slice(row, row + 1), slice(None)),
+            block,
+            slice(channel, channel + 1),
+        )
 
     with ThreadPoolExecutor(max_workers=8) as executor:
         list(executor.map(lambda call: write(*call), calls))
@@ -215,9 +217,9 @@ def test_neighbouring_strips_written_at_once(tmp_path: Path) -> None:
 def test_tile_rows_written_in_place(tmp_path: Path) -> None:
     """Part of some rows is written where astropy finds it, and nothing else in the file changes."""
     path = create_output_fits(tmp_path / "out.fits", strip_test_header("freq_stokes"))
-    location = data_location(path)
+    output = fits_data(path)
     block = np.arange(2 * 3 * 2, dtype=np.float32).reshape(2, 3, 2) + 1
-    write_tile_rows(location, (slice(2, 5), slice(1, 3)), slice(1, 3), block)
+    write_block(output, (slice(2, 5), slice(1, 3)), block, slice(1, 3))
     expected = np.zeros((3, 7, 5), dtype=np.float32)
     expected[1:3, 2:5, 1:3] = block
     assert np.array_equal(np.asarray(fits.getdata(path)).reshape(3, 7, 5), expected)
@@ -228,7 +230,7 @@ def test_tile_rows_written_in_place(tmp_path: Path) -> None:
         ((slice(6, 8), slice(0, 2)), (1, 2, 2)),
     ):
         with pytest.raises(ValueError, match="does not fill"):
-            write_tile_rows(location, region, slice(0, 1), np.zeros(shape))
+            write_block(output, region, np.zeros(shape), slice(0, 1))
 
 
 def band_test_plan(tmp_path: Path, n_channels: int) -> tuple[MosaicPlan, list[Any]]:
