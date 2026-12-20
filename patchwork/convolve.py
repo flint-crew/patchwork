@@ -29,6 +29,7 @@ from patchwork.io import (
     celestial_wcs,
     check_output_fits,
     create_output_fits,
+    fits_data,
     read_block,
     read_image_info,
     suffixed_name,
@@ -698,35 +699,33 @@ def convolve_cube(
     header["HISTORY"] = "Convolved to a common beam by patchwork"
     create_output_fits(output_path, header, tuple(new_beams))
     pixel_scale_matrix = celestial_wcs(info.header).pixel_scale_matrix
-    with fits.open(output_path, mode="update", memmap=True) as hdul:
-        hdu = hdul[0]
-        hdu.data  # noqa: B018  # Map the data once, before any thread writes to it
+    output = fits_data(output_path)
 
-        def convolve_channel(channel: int) -> None:
-            old, new = info.channel_beams[channel], new_beams[channel]
-            channel_slice = slice(channel, channel + 1)
-            if not new.is_usable() or old is None:
-                write_block(
-                    hdu,
-                    (slice(None), slice(None)),
-                    np.full((1, *info.shape), np.nan),
-                    channel_slice,
-                )
-                return
-            plane = read_block(path, channels=channel_slice, dtype=np.float32)[0]
-            convolved = convolve_to_beam(
-                plane, old, new, pixel_scale_matrix, backend=backend
+    def convolve_channel(channel: int) -> None:
+        old, new = info.channel_beams[channel], new_beams[channel]
+        channel_slice = slice(channel, channel + 1)
+        if not new.is_usable() or old is None:
+            write_block(
+                output,
+                (slice(None), slice(None)),
+                np.full((1, *info.shape), np.nan),
+                channel_slice,
             )
-            write_block(hdu, (slice(None), slice(None)), convolved[None], channel_slice)
+            return
+        plane = read_block(path, channels=channel_slice, dtype=np.float32)[0]
+        convolved = convolve_to_beam(
+            plane, old, new, pixel_scale_matrix, backend=backend
+        )
+        write_block(output, (slice(None), slice(None)), convolved[None], channel_slice)
 
-        if threads > 1 and len(selected) > 1:
-            # The FFTs and the copies release the GIL, and each channel is its own
-            # part of the file
-            with ThreadPoolExecutor(min(threads, len(selected))) as pool:
-                list(pool.map(convolve_channel, selected))
-        else:
-            for channel in selected:
-                convolve_channel(channel)
+    if threads > 1 and len(selected) > 1:
+        # The FFTs and the copies release the GIL, and each channel is its own
+        # part of the file
+        with ThreadPoolExecutor(min(threads, len(selected))) as pool:
+            list(pool.map(convolve_channel, selected))
+    else:
+        for channel in selected:
+            convolve_channel(channel)
     logger.info(f"Written {output_path}")
     return output_path
 

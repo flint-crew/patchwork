@@ -9,7 +9,7 @@ import pytest
 from astropy.io import fits
 from distributed import Client, LocalCluster
 
-from patchwork.io import read_window
+from patchwork.io import read_block
 from patchwork.mosaic import mosaic
 from patchwork.options import (
     CombineOptions,
@@ -543,9 +543,9 @@ def test_unusable_channels_are_not_read(
 
     def recorded(path: Path, region: Any, channels: slice, out: Any) -> Any:
         read.append((path.name, channels.start, channels.stop))
-        return read_window(path, region, channels, out)
+        return read_block(path, region, channels, out=out)
 
-    monkeypatch.setattr(fused, "read_window", recorded)
+    monkeypatch.setattr(fused, "read_block", recorded)
     options = cube_options_for_test(resample=ResampleOptions(backend="fused"))
     mosaic(all_cubes(beams), tmp_path / "field", options)
     assert sorted(set(read)) == sorted(
@@ -555,11 +555,9 @@ def test_unusable_channels_are_not_read(
     )
 
 
-def test_read_window(tmp_path: Path) -> None:
-    """Windows are read straight from plain float32 files, and by astropy from any other, with the same result."""
+def test_read_block_into_out(tmp_path: Path) -> None:
+    """Windows are read into an array given for them, from files of any layout or type, with the same result."""
     import gzip  # noqa: PLC0415
-
-    from patchwork import io  # noqa: PLC0415
 
     cube = write_beam_cubes(tmp_path, "beam00", BEAM_CENTRES[0], size=40)["q"]
     casa = write_beam_cubes(
@@ -572,19 +570,16 @@ def test_read_window(tmp_path: Path) -> None:
     zipped.write_bytes(gzip.compress(cube.read_bytes()))
 
     region, channels = (slice(3, 30), slice(10, 21)), slice(1, 4)
-    expected = io.read_block(cube, region, channels, dtype=np.float32)
-    for path, mapped in ((cube, True), (casa, True), (double, False), (zipped, False)):
-        status = path.stat()
-        location = io._mapped_location(str(path), status.st_mtime_ns, status.st_size)
-        assert (location is not None) == mapped
+    expected = read_block(cube, region, channels, dtype=np.float32)
+    for path in (cube, casa, double, zipped):
         out = np.zeros((3, 27, 11), dtype=np.float32)
-        assert io.read_window(path, region, channels, out) is out
+        assert read_block(path, region, channels, out=out) is out
         assert np.array_equal(out, expected)
     # Every channel, and a file that has been rewritten since it was last read
     with fits.open(cube, mode="update") as hdul:
         hdul[0].data[...] += 1
     out = np.zeros((5, 27, 11), dtype=np.float32)
-    io.read_window(cube, region, None, out)
+    read_block(cube, region, None, out=out)
     assert np.allclose(out[1:4], expected + 1)
 
 

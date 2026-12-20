@@ -27,10 +27,9 @@ from astropy.io import fits
 from patchwork.io import (
     beams_header,
     create_output_fits,
-    data_location,
+    fits_data,
     read_rows,
-    write_rows,
-    write_tile_rows,
+    write_block,
 )
 from patchwork.logging import logger
 from patchwork.options import RunOptions
@@ -42,7 +41,7 @@ if TYPE_CHECKING:
 
     from numpy.typing import NDArray
 
-    from patchwork.io import DataLocation, Slices
+    from patchwork.io import FitsData, Slices
     from patchwork.options import MosaicOptions
     from patchwork.plan import MosaicNames, MosaicPlan
     from patchwork.tile import TileResult
@@ -104,7 +103,7 @@ def write_tiles(
         RuntimeError: Raised if the results end before every tile of a band has arrived
     """
     # The noise is written from the weights once they are, so is not created yet
-    files = tuple(map(data_location, (*plan.names.images, *plan.names.weights)))
+    files = tuple(map(fits_data, (*plan.names.images, *plan.names.weights)))
     width = plan.frame.shape[1]
     tiles_in_band = Counter(tile[0].start for tile in plan.tiles)
     # By their first row and first channel
@@ -144,7 +143,7 @@ def write_tiles(
         if band is None:
             started = time.perf_counter()
             for location, block in zip(files, blocks, strict=True):
-                write_tile_rows(location, result.slices, channels, block)
+                write_block(location, result.slices, block, channels)
             row_tiles += 1
             row_seconds += time.perf_counter() - started
             logger.debug(
@@ -159,7 +158,7 @@ def write_tiles(
             continue
         started = time.perf_counter()
         for location, data in zip(files, band.data, strict=True):
-            write_rows(location, rows, channels, data)
+            write_block(location, (rows, slice(None)), data, channels)
         del bands[key]
         held -= band.data.nbytes
         seconds = time.perf_counter() - started
@@ -211,17 +210,17 @@ def write_noise(plan: MosaicPlan, strip_rows: int = 1024) -> None:
                     noise_path, weight_hdul["BEAMS"].data, weight_hdul["BEAMS"].header
                 )
         # Whole rows at a time, each one run of bytes, as the tiles are written
-        weight_location, noise_location = (
-            data_location(weight_path),
-            data_location(noise_path),
-        )
+        weight_location, noise_location = fits_data(weight_path), fits_data(noise_path)
         n_rows = noise_location.shape[-2]
         for channel in range(noise_location.n_channels):
             for row in range(0, n_rows, strip_rows):
                 rows = slice(row, min(row + strip_rows, n_rows))
                 noise = noise_of(read_rows(weight_location, rows, channel))
-                write_rows(
-                    noise_location, rows, slice(channel, channel + 1), noise[None]
+                write_block(
+                    noise_location,
+                    (rows, slice(None)),
+                    noise[None],
+                    slice(channel, channel + 1),
                 )
         logger.info(f"Written {noise_path}")
 
@@ -318,11 +317,11 @@ def noise_zarr_tile(tile: Slices, plan: MosaicPlan) -> None:
 class FitsLocations(NamedTuple):
     """Where the data of each FITS output of a mosaic lies, for tasks to write their strips into"""
 
-    images: tuple[DataLocation, ...]
+    images: tuple[FitsData, ...]
     """The data of each image"""
-    weights: tuple[DataLocation, ...]
+    weights: tuple[FitsData, ...]
     """The data of each weight"""
-    noises: tuple[DataLocation, ...]
+    noises: tuple[FitsData, ...]
     """The data of each noise image"""
 
 
@@ -330,9 +329,9 @@ def fits_locations(plan: MosaicPlan) -> FitsLocations:
     """Find where the data of each created FITS output of a mosaic lies."""
     names = plan.names
     return FitsLocations(
-        images=tuple(map(data_location, names.images)),
-        weights=tuple(map(data_location, names.weights)),
-        noises=tuple(map(data_location, names.noises)),
+        images=tuple(map(fits_data, names.images)),
+        weights=tuple(map(fits_data, names.weights)),
+        noises=tuple(map(fits_data, names.noises)),
     )
 
 
@@ -353,7 +352,7 @@ def mosaic_strip_to_fits(
     blocks = (*result.images, *result.weights)
 
     def write(index: int) -> None:
-        write_rows(files[index], strip[0], written, blocks[index])
+        write_block(files[index], (strip[0], slice(None)), blocks[index], written)
 
     threads = 1
     if resolve_backend(options.resample.backend) == "fused":
@@ -382,7 +381,12 @@ def noise_fits_strip(strip: Slices, locations: FitsLocations) -> None:
     ):
         for channel in range(weight_location.n_channels):
             noise = noise_of(read_rows(weight_location, rows, channel))
-            write_rows(noise_location, rows, slice(channel, channel + 1), noise[None])
+            write_block(
+                noise_location,
+                (rows, slice(None)),
+                noise[None],
+                slice(channel, channel + 1),
+            )
 
 
 Call = tuple["Callable[..., Any]", tuple[Any, ...]]

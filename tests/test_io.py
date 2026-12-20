@@ -12,12 +12,13 @@ from patchwork.io import (
     beam_number_from_name,
     check_output_fits,
     create_output_fits,
+    fits_data,
     frequency_from_header,
     read_block,
     read_image_info,
     read_plane,
     read_plane_at,
-    readable_location,
+    read_rows,
     write_block,
 )
 
@@ -147,9 +148,11 @@ def test_create_and_write_output(tmp_path: Path) -> None:
     header = image_header(150.0, -30.0, size=50)
     header["BITPIX"] = 16
     path = create_output_fits(tmp_path / "out.fits", header)
-    with fits.open(path, mode="update", memmap=True) as hdul:
-        assert hdul[0].data.shape == (1, 1, 50, 50)
-        write_block(hdul[0], (slice(0, 10), slice(20, 30)), np.ones((1, 10, 10)))
+    data = fits_data(path)
+    assert data.shape == (1, 1, 50, 50)
+    write_block(data, (slice(0, 10), slice(20, 30)), np.ones((1, 10, 10)))
+    with pytest.raises(ValueError, match="does not fill"):
+        write_block(data, (slice(0, 10), slice(20, 30)), np.ones((1, 10, 9)))
 
     with fits.open(path) as hdul:
         data = hdul[0].data
@@ -187,32 +190,42 @@ def test_read_plane_at_matches_astropy(tmp_path: Path) -> None:
     data = np.random.default_rng(0).normal(size=(3, 4, 5, 7, 6)).astype(np.float32)
     path = tmp_path / "cube.fits"
     fits.writeto(path, data)
-    location = readable_location(path)
-    assert location is not None
+    location = fits_data(path).location
     for index in [(0, 0, 0), (2, 3, 4), (1, 2, 3)]:
         assert np.array_equal(read_plane_at(location, index), data[index])
     with pytest.raises(ValueError, match="does not pick a plane"):
         read_plane_at(location, (0, 0))
-    with pytest.raises(ValueError, match="invalid entry"):
+    with pytest.raises(IndexError, match="out of bounds"):
         read_plane_at(location, (3, 0, 0))
     # A file that ends early, after its layout was found
     with path.open("r+b") as file:
         file.truncate(location.offset + 4 * 6 * 7 * 10)
-    with pytest.raises(ValueError, match="ends before the plane"):
+    with pytest.raises(EOFError, match="ends"):
         read_plane_at(location, (2, 3, 4))
 
 
-def test_readable_location_only_of_plain_float32(tmp_path: Path) -> None:
-    """Data that are not plain float32, or not all there, are left to astropy to read."""
-    data = np.ones((4, 5), dtype=np.float32)
-    plain, double, scaled = (
-        tmp_path / f"{name}.fits" for name in ("plain", "double", "scaled")
-    )
-    fits.writeto(plain, data)
-    fits.writeto(double, data.astype(np.float64))
-    hdu = fits.PrimaryHDU(data)
-    hdu.header["BSCALE"] = 2.0
-    hdu.writeto(scaled)
-    assert readable_location(plain) is not None
-    assert readable_location(double) is None
-    assert readable_location(scaled) is None
+@pytest.mark.parametrize("storage", ["float32", "float64", "scaled", "int16", "gzip"])
+def test_reads_match_astropy_however_stored(tmp_path: Path, storage: str) -> None:
+    """Data are read as astropy reads them, in a floating type, whether stored as they are, scaled or compressed."""
+    values = np.arange(2 * 9 * 8).reshape(2, 9, 8)
+    hdu = fits.PrimaryHDU(values.astype(np.int16 if storage == "int16" else np.float32))
+    if storage == "float64":
+        hdu.data = values.astype(np.float64)
+    if storage == "scaled":
+        hdu.scale("int16", bscale=0.5)
+    hdu.header["CTYPE3"] = "FREQ"
+    path = tmp_path / ("cube.fits.gz" if storage == "gzip" else "cube.fits")
+    hdu.writeto(path)
+    expected = fits.getdata(path)
+
+    data = fits_data(path)
+    rows = read_rows(data, slice(1, 8), channel=1, step=3)
+    plane = read_plane_at(data.location, (1,))
+    block = read_block(path, (slice(2, 5), slice(1, 4)), slice(0, 2))
+    for got, want in [
+        (rows, expected[1, 1:8:3]),
+        (plane, expected[1]),
+        (block, expected[:, 2:5, 1:4]),
+    ]:
+        assert np.issubdtype(got.dtype, np.floating)
+        assert np.array_equal(got, want)

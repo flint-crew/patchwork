@@ -23,7 +23,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
-from astropy.io import fits
 from capn_crunch import add_options_to_parser, create_options_from_parser
 
 from patchwork import __version__
@@ -33,6 +32,7 @@ from patchwork.io import (
     ImageInfo,
     check_output_fits,
     create_output_fits,
+    fits_data,
     read_block,
     read_image_info,
     suffixed_name,
@@ -150,48 +150,41 @@ def rotate_pair(
         f"to north at each pixel{', with the rotation reversed' if reverse_rotation else ''}: "
         f"{q_info.n_channels} channels in {len(blocks)} blocks of rows on {threads} threads"
     )
-    with (
-        fits.open(outputs[0], mode="update", memmap=True) as q_hdul,
-        fits.open(outputs[1], mode="update", memmap=True) as u_hdul,
-    ):
-        q_hdu, u_hdu = q_hdul[0], u_hdul[0]
-        # Map the data once, before any thread writes to it
-        q_hdu.data  # noqa: B018
-        u_hdu.data  # noqa: B018
+    q_data, u_data = fits_data(outputs[0]), fits_data(outputs[1])
 
-        done = 0
-        counting = threading.Lock()
+    done = 0
+    counting = threading.Lock()
 
-        def rotate_block(block: slice) -> None:
-            nonlocal done
-            started = time.perf_counter()
-            region = (block, slice(0, nx))
-            angle = frame_angle(centre, tile_coordinates(q_info.wcs, region).vectors)
-            if reverse_rotation:
-                angle = -angle
-            q, u = rotate_linear(
-                np.asarray(read_block(q_path, region), dtype=np.float64),
-                np.asarray(read_block(u_path, region), dtype=np.float64),
-                angle,
-            )
-            write_block(q_hdu, region, q)
-            write_block(u_hdu, region, u)
-            with counting:
-                done += block.stop - block.start
-                rows_done = done
-            logger.debug(
-                f"Rotated rows {block.start}-{block.stop} of {q_path} and {u_path} "
-                f"in {time.perf_counter() - started:.1f} s; {rows_done} of {ny} rows "
-                f"({rows_done / ny:.0%}) done"
-            )
+    def rotate_block(block: slice) -> None:
+        nonlocal done
+        started = time.perf_counter()
+        region = (block, slice(0, nx))
+        angle = frame_angle(centre, tile_coordinates(q_info.wcs, region).vectors)
+        if reverse_rotation:
+            angle = -angle
+        q, u = rotate_linear(
+            np.asarray(read_block(q_path, region), dtype=np.float64),
+            np.asarray(read_block(u_path, region), dtype=np.float64),
+            angle,
+        )
+        write_block(q_data, region, q)
+        write_block(u_data, region, u)
+        with counting:
+            done += block.stop - block.start
+            rows_done = done
+        logger.debug(
+            f"Rotated rows {block.start}-{block.stop} of {q_path} and {u_path} "
+            f"in {time.perf_counter() - started:.1f} s; {rows_done} of {ny} rows "
+            f"({rows_done / ny:.0%}) done"
+        )
 
-        if threads > 1 and len(blocks) > 1:
-            with ThreadPoolExecutor(min(threads, len(blocks))) as pool:
-                # Consumed, so that a block that fails is raised here
-                list(pool.map(rotate_block, blocks))
-        else:
-            for block in blocks:
-                rotate_block(block)
+    if threads > 1 and len(blocks) > 1:
+        with ThreadPoolExecutor(min(threads, len(blocks))) as pool:
+            # Consumed, so that a block that fails is raised here
+            list(pool.map(rotate_block, blocks))
+    else:
+        for block in blocks:
+            rotate_block(block)
     for output in outputs:
         logger.info(f"Written {output}")
     return outputs
